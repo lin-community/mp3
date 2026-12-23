@@ -1,0 +1,181 @@
+//! `@NoGC` MPEG-1 Layer III bitstream reader and Huffman symbol decoder (pure value cursor, zero `var` params).
+
+struct BitReadRes {
+	value: I64
+	pos: I64
+}
+
+@NoGC
+fun ReadBitAt(buf: Slice[U8], bitPos: I64) -> I64 {
+	let byteIdx = bitPos >> 3
+	let shift = 7 - (bitPos & 7)
+	buf[byteIdx] as I64 >> shift & 1
+}
+
+@NoGC
+fun ReadBitVal(buf: Slice[U8], pos: I64, end: I64) -> BitReadRes {
+	if pos >= end { return BitReadRes{ value: 0; pos: pos } }
+	BitReadRes{ value: ReadBitAt(buf, pos); pos: pos + 1 }
+}
+
+@NoGC
+fun ReadBitsVal(buf: Slice[U8], pos: I64, end: I64, count: I64) -> BitReadRes {
+	if count <= 0 { return BitReadRes{ value: 0; pos: pos } }
+	var p = pos
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < count {
+		if p >= end {
+			acc = acc << 1
+		} else {
+			acc = acc << 1 | ReadBitAt(buf, p)
+			p += 1
+		}
+		i += 1
+	}
+	BitReadRes{ value: acc; pos: p }
+}
+
+@NoGC
+fun DecodeTrieSymbolVal(buf: Slice[U8], pos: I64, end: I64, trie: Slice[I32]) -> BitReadRes {
+	let nodeCount = trie.Len() / 2
+	var node: I64 = 0
+	var p = pos
+	var steps: I64 = 0
+	for steps < 32 {
+		if p >= end { return BitReadRes{ value: -1; pos: p } }
+		if node < 0 || node >= nodeCount { return BitReadRes{ value: -1; pos: p } }
+		let bit = ReadBitAt(buf, p)
+		p += 1
+		let val = trie[node * 2 + bit] as I64
+		if val < 0 { return BitReadRes{ value: -val - 1; pos: p } }
+		node = val
+		steps += 1
+	}
+	BitReadRes{ value: -1; pos: p }
+}
+
+/// Decodes one big-values pair `(x, y)` into `dst[outIdx]` and `dst[outIdx + 1]`.
+/// Returns the updated bit position. Handles `linbits` escapes and sign bits.
+@NoGC
+fun DecodeBigValuesPair(buf: Slice[U8], pos: I64, end: I64, tableIdx: I64, dst: Slice[I64], outIdx: I64) -> I64 {
+	if tableIdx <= 0 || tableIdx >= 32 {
+		dst[outIdx] = 0
+		dst[outIdx + 1] = 0
+		return pos
+	}
+	let tid = HUFF_TABLE_ID[tableIdx]
+	if tid == 0 {
+		dst[outIdx] = 0
+		dst[outIdx + 1] = 0
+		return pos
+	}
+	let dim = HUFF_DIM[tableIdx]
+	let linbits = HUFF_LINBITS[tableIdx]
+	let maxEsc = dim - 1
+	let trie = HuffTrieById(tid)
+	let symRes = DecodeTrieSymbolVal(buf, pos, end, trie)
+	var p = symRes.pos
+	if symRes.value < 0 {
+		dst[outIdx] = 0
+		dst[outIdx + 1] = 0
+		return p
+	}
+	var x = symRes.value / dim
+	var y = symRes.value % dim
+	if x == maxEsc && linbits > 0 {
+		let r = ReadBitsVal(buf, p, end, linbits)
+		x += r.value
+		p = r.pos
+	}
+	if x != 0 {
+		let r = ReadBitVal(buf, p, end)
+		p = r.pos
+		if r.value != 0 {
+			x = -x
+		}
+	}
+	if y == maxEsc && linbits > 0 {
+		let r = ReadBitsVal(buf, p, end, linbits)
+		y += r.value
+		p = r.pos
+	}
+	if y != 0 {
+		let r = ReadBitVal(buf, p, end)
+		p = r.pos
+		if r.value != 0 {
+			y = -y
+		}
+	}
+	dst[outIdx] = x
+	dst[outIdx + 1] = y
+	p
+}
+
+/// Decodes one count1 quadruple `(v, w, x, y)` into `dst[outIdx..outIdx+4]`.
+/// Returns the updated bit position. Table A (0) uses Huffman trie; Table B (1) uses fixed 4-bit inverted codes.
+@NoGC
+fun DecodeCount1Quad(buf: Slice[U8], pos: I64, end: I64, tableSelect: I64, dst: Slice[I64], outIdx: I64) -> I64 {
+	var sym: I64 = 0
+	var p = pos
+	if tableSelect == 0 {
+		let r = DecodeTrieSymbolVal(buf, p, end, HUFF_COUNT1_A)
+		p = r.pos
+		if r.value < 0 {
+			dst[outIdx] = 0
+			dst[outIdx + 1] = 0
+			dst[outIdx + 2] = 0
+			dst[outIdx + 3] = 0
+			return p
+		}
+		sym = r.value
+	} else {
+		if end - p < 4 {
+			dst[outIdx] = 0
+			dst[outIdx + 1] = 0
+			dst[outIdx + 2] = 0
+			dst[outIdx + 3] = 0
+			return p
+		}
+		let r = ReadBitsVal(buf, p, end, 4)
+		p = r.pos
+		sym = r.value ^ 0x0F
+	}
+	var v = sym >> 3 & 1
+	var w = sym >> 2 & 1
+	var x = sym >> 1 & 1
+	var y = sym & 1
+	if v != 0 {
+		let r = ReadBitVal(buf, p, end)
+		p = r.pos
+		if r.value != 0 {
+			v = -1
+		}
+	}
+	if w != 0 {
+		let r = ReadBitVal(buf, p, end)
+		p = r.pos
+		if r.value != 0 {
+			w = -1
+		}
+	}
+	if x != 0 {
+		let r = ReadBitVal(buf, p, end)
+		p = r.pos
+		if r.value != 0 {
+			x = -1
+		}
+	}
+	if y != 0 {
+		let r = ReadBitVal(buf, p, end)
+		p = r.pos
+		if r.value != 0 {
+			y = -1
+		}
+	}
+	dst[outIdx] = v
+	dst[outIdx + 1] = w
+	dst[outIdx + 2] = x
+	dst[outIdx + 3] = y
+	p
+}

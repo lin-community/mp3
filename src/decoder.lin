@@ -1,0 +1,467 @@
+//! MPEG-1 Layer III scalefactor/Huffman orchestration, bit reservoir, and public `DecodeMp3` API.
+
+import audio
+
+const MAIN_DATA_BUF_CAP: I64 = 4096
+
+fun MakeZeroI64(n: I64) -> List[I64] {
+	let out: List[I64] = []
+	var i: I64 = 0
+	for i < n {
+		out.Push(0)
+		i += 1
+	}
+	out
+}
+
+fun MakeZeroF64(n: I64) -> List[F64] {
+	let out: List[F64] = []
+	var i: I64 = 0
+	for i < n {
+		out.Push(0.0)
+		i += 1
+	}
+	out
+}
+
+fun MakeZeroU8(n: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+struct DecoderState {
+	reservoir: List[U8]
+	resLen: I64
+	isBufL: List[I64]
+	isBufR: List[I64]
+	scfLongL: List[I64]
+	scfLongR: List[I64]
+	scfShortL: List[I64]
+	scfShortR: List[I64]
+	xrL: List[F64]
+	xrR: List[F64]
+	reorderTmp: List[F64]
+	imdctOut: List[F64]
+	hybridL: List[F64]
+	hybridR: List[F64]
+	overlapL: List[F64]
+	overlapR: List[F64]
+	synthVL: List[F64]
+	synthVR: List[F64]
+	synthOffL: I64
+	synthOffR: I64
+	sbTmp: List[F64]
+	pcmTmpL: List[F64]
+	pcmTmpR: List[F64]
+}
+
+fun NewDecoderState() -> DecoderState {
+	DecoderState{
+		reservoir: MakeZeroU8(MAIN_DATA_BUF_CAP)
+		resLen: 0
+		isBufL: MakeZeroI64(MAX_SAMPLES_PER_GR)
+		isBufR: MakeZeroI64(MAX_SAMPLES_PER_GR)
+		scfLongL: MakeZeroI64(23)
+		scfLongR: MakeZeroI64(23)
+		scfShortL: MakeZeroI64(39)
+		scfShortR: MakeZeroI64(39)
+		xrL: MakeZeroF64(MAX_SAMPLES_PER_GR)
+		xrR: MakeZeroF64(MAX_SAMPLES_PER_GR)
+		reorderTmp: MakeZeroF64(MAX_SAMPLES_PER_GR)
+		imdctOut: MakeZeroF64(36)
+		hybridL: MakeZeroF64(MAX_SAMPLES_PER_GR)
+		hybridR: MakeZeroF64(MAX_SAMPLES_PER_GR)
+		overlapL: MakeZeroF64(MAX_SAMPLES_PER_GR)
+		overlapR: MakeZeroF64(MAX_SAMPLES_PER_GR)
+		synthVL: MakeZeroF64(1024)
+		synthVR: MakeZeroF64(1024)
+		synthOffL: 0
+		synthOffR: 0
+		sbTmp: MakeZeroF64(SUBBAND_COUNT)
+		pcmTmpL: MakeZeroF64(MAX_SAMPLES_PER_GR)
+		pcmTmpR: MakeZeroF64(MAX_SAMPLES_PER_GR)
+	}
+}
+
+struct HuffDecodeRes {
+	rzero: I64
+	pos: I64
+}
+
+@NoGC
+fun ReadScaleFactorsCore(buf: Slice[U8], startPos: I64, endPos: I64, gr: I64, scfsi: I64, gi: GranuleInfo, scfLong: Slice[I64], scfShort: Slice[I64]) -> I64 {
+	var p = startPos
+	let slen1 = SLEN1_TABLE[gi.scalefacCompress & 0x0F]
+	let slen2 = SLEN2_TABLE[gi.scalefacCompress & 0x0F]
+	if gi.windowSwitching && gi.blockType == 2 {
+		if gi.mixedBlock {
+			var sfb: I64 = 0
+			for sfb < 8 {
+				let r = ReadBitsVal(buf, p, endPos, slen1)
+				scfLong[sfb] = r.value
+				p = r.pos
+				sfb += 1
+			}
+			var s = 3
+			for s < 6 {
+				var w: I64 = 0
+				for w < 3 {
+					let r = ReadBitsVal(buf, p, endPos, slen1)
+					scfShort[s * 3 + w] = r.value
+					p = r.pos
+					w += 1
+				}
+				s += 1
+			}
+			var s2 = 6
+			for s2 < 12 {
+				var w: I64 = 0
+				for w < 3 {
+					let r = ReadBitsVal(buf, p, endPos, slen2)
+					scfShort[s2 * 3 + w] = r.value
+					p = r.pos
+					w += 1
+				}
+				s2 += 1
+			}
+		} else {
+			var s: I64 = 0
+			for s < 6 {
+				var w: I64 = 0
+				for w < 3 {
+					let r = ReadBitsVal(buf, p, endPos, slen1)
+					scfShort[s * 3 + w] = r.value
+					p = r.pos
+					w += 1
+				}
+				s += 1
+			}
+			var s2 = 6
+			for s2 < 12 {
+				var w: I64 = 0
+				for w < 3 {
+					let r = ReadBitsVal(buf, p, endPos, slen2)
+					scfShort[s2 * 3 + w] = r.value
+					p = r.pos
+					w += 1
+				}
+				s2 += 1
+			}
+		}
+		scfShort[36] = 0
+		scfShort[37] = 0
+		scfShort[38] = 0
+	} else {
+		if gr == 0 || scfsi & 0x08 == 0 {
+			var b: I64 = 0
+			for b < 6 {
+				let r = ReadBitsVal(buf, p, endPos, slen1)
+				scfLong[b] = r.value
+				p = r.pos
+				b += 1
+			}
+		}
+		if gr == 0 || scfsi & 0x04 == 0 {
+			var b = 6
+			for b < 11 {
+				let r = ReadBitsVal(buf, p, endPos, slen1)
+				scfLong[b] = r.value
+				p = r.pos
+				b += 1
+			}
+		}
+		if gr == 0 || scfsi & 0x02 == 0 {
+			var b = 11
+			for b < 16 {
+				let r = ReadBitsVal(buf, p, endPos, slen2)
+				scfLong[b] = r.value
+				p = r.pos
+				b += 1
+			}
+		}
+		if gr == 0 || scfsi & 0x01 == 0 {
+			var b = 16
+			for b < 21 {
+				let r = ReadBitsVal(buf, p, endPos, slen2)
+				scfLong[b] = r.value
+				p = r.pos
+				b += 1
+			}
+		}
+		scfLong[21] = 0
+		scfLong[22] = 0
+	}
+	p
+}
+
+/// Decodes Huffman spectral coefficients (`big_values` + `count1` + zero fill) for one granule/channel.
+/// Returns the first zero-region index (`rzero`) and the updated bit position.
+@NoGC
+fun DecodeHuffmanCore(buf: Slice[U8], startPos: I64, endPos: I64, part23End: I64, srIdx: I64, gi: GranuleInfo, isDst: Slice[I64]) -> HuffDecodeRes {
+	var i: I64 = 0
+	for i < MAX_SAMPLES_PER_GR {
+		isDst[i] = 0
+		i += 1
+	}
+	let bigEnd = gi.bigValues * 2
+	var r1Start: I64 = 0
+	var r2Start: I64 = 0
+	if gi.windowSwitching && gi.blockType == 2 {
+		r1Start = 36
+		r2Start = MAX_SAMPLES_PER_GR
+	} else {
+		let sfbLong = SfbLongTable(srIdx)
+		let r0Idx = if gi.region0Count + 1 < 23 { gi.region0Count + 1 } else { 22 }
+		let r1Idx = if gi.region0Count + gi.region1Count + 2 < 23 { gi.region0Count + gi.region1Count + 2 } else { 22 }
+		r1Start = sfbLong[r0Idx]
+		r2Start = sfbLong[r1Idx]
+	}
+	let limit = if part23End < endPos { part23End } else { endPos }
+	var p = startPos
+	var idx: I64 = 0
+	for idx < bigEnd && idx + 1 < MAX_SAMPLES_PER_GR {
+		let tableIdx = if idx < r1Start {
+			gi.tableSelect0
+		} else if idx < r2Start {
+			gi.tableSelect1
+		} else {
+			gi.tableSelect2
+		}
+		p = DecodeBigValuesPair(buf, p, limit, tableIdx, isDst, idx)
+		idx += 2
+	}
+	for idx + 3 < MAX_SAMPLES_PER_GR && p < limit {
+		p = DecodeCount1Quad(buf, p, limit, gi.count1TableSelect, isDst, idx)
+		idx += 4
+	}
+	if part23End <= endPos {
+		p = part23End
+	}
+	HuffDecodeRes{ rzero: idx; pos: p }
+}
+
+fun AppendReservoir(res: Slice[U8], resLen: I64, data: Slice[U8], start: I64, end: I64) -> I64 {
+	var curLen = resLen
+	var srcStart = start
+	var copyLen = end - srcStart
+	if copyLen <= 0 { return curLen }
+	if copyLen >= MAIN_DATA_BUF_CAP {
+		srcStart = end - MAIN_DATA_BUF_CAP
+		copyLen = MAIN_DATA_BUF_CAP
+		curLen = 0
+	}
+	if curLen + copyLen > MAIN_DATA_BUF_CAP {
+		let drop = curLen + copyLen - MAIN_DATA_BUF_CAP
+		let keep = curLen - drop
+		var i: I64 = 0
+		for i < keep {
+			res[i] = res[i + drop]
+			i += 1
+		}
+		curLen = keep
+	}
+	var j: I64 = 0
+	for j < copyLen {
+		res[curLen + j] = data[srcStart + j]
+		j += 1
+	}
+	curLen + copyLen
+}
+
+struct FrameDecodeRes {
+	resLen: I64
+	synthOffL: I64
+	synthOffR: I64
+}
+
+fun DecodeFrameCore(state: DecoderState, data: Slice[U8], frameStart: I64, hdr: FrameHeader, outSamples: List[F64]) -> FrameDecodeRes {
+	let crcLen = if hdr.hasCrc { 2 } else { 0 }
+	let sideStart = frameStart + 4 + crcLen
+	let mainStart = sideStart + hdr.sideInfoSize
+	let frameEnd = frameStart + hdr.frameSize
+	let side = ParseSideInfo(data, sideStart, hdr.channels)
+	let prevLen = state.resLen
+	let resSlice = state.reservoir.AsSlice()
+	let newResLen = AppendReservoir(resSlice, prevLen, data, mainStart, frameEnd)
+	let curFrameBytes = frameEnd - mainStart
+	let curMainStart = newResLen - curFrameBytes
+	var bitStart = (curMainStart - side.mainDataBegin) * 8
+	if bitStart < 0 || side.mainDataBegin > prevLen {
+		bitStart = curMainStart * 8
+	}
+	var bitPos = bitStart
+	let bitEnd = newResLen * 8
+	var synthOffL = state.synthOffL
+	var synthOffR = state.synthOffR
+	var gr: I64 = 0
+	for gr < 2 {
+		let giL = if gr == 0 { side.gr0Ch0 } else { side.gr1Ch0 }
+		let p23EndL = bitPos + giL.part23Length
+		let boundedEndL = if p23EndL < bitEnd { p23EndL } else { bitEnd }
+		bitPos = ReadScaleFactorsCore(resSlice, bitPos, bitEnd, gr, side.scfsi0, giL, state.scfLongL.AsSlice(), state.scfShortL.AsSlice())
+		let hResL = DecodeHuffmanCore(resSlice, bitPos, bitEnd, boundedEndL, hdr.sampleRateIdx, giL, state.isBufL.AsSlice())
+		bitPos = hResL.pos
+		RequantizeCore(hdr.sampleRateIdx, giL, state.isBufL.AsSlice(), state.scfLongL.AsSlice(), state.scfShortL.AsSlice(), state.xrL.AsSlice(), state.reorderTmp.AsSlice())
+		if hdr.channels == 2 {
+			let giR = if gr == 0 { side.gr0Ch1 } else { side.gr1Ch1 }
+			let p23EndR = bitPos + giR.part23Length
+			let boundedEndR = if p23EndR < bitEnd { p23EndR } else { bitEnd }
+			bitPos = ReadScaleFactorsCore(resSlice, bitPos, bitEnd, gr, side.scfsi1, giR, state.scfLongR.AsSlice(), state.scfShortR.AsSlice())
+			let hResR = DecodeHuffmanCore(resSlice, bitPos, bitEnd, boundedEndR, hdr.sampleRateIdx, giR, state.isBufR.AsSlice())
+			bitPos = hResR.pos
+			let rzeroR = hResR.rzero
+			RequantizeCore(hdr.sampleRateIdx, giR, state.isBufR.AsSlice(), state.scfLongR.AsSlice(), state.scfShortR.AsSlice(), state.xrR.AsSlice(), state.reorderTmp.AsSlice())
+			if hdr.channelMode == 1 {
+				StereoProcessCore(hdr.modeExt, hdr.sampleRateIdx, state.xrL.AsSlice(), state.xrR.AsSlice(), rzeroR, state.scfLongR.AsSlice())
+			}
+			AntialiasCore(giL, state.xrL.AsSlice())
+			AntialiasCore(giR, state.xrR.AsSlice())
+			HybridImdctCore(giL, state.xrL.AsSlice(), state.overlapL.AsSlice(), state.imdctOut.AsSlice(), state.hybridL.AsSlice())
+			HybridImdctCore(giR, state.xrR.AsSlice(), state.overlapR.AsSlice(), state.imdctOut.AsSlice(), state.hybridR.AsSlice())
+			var t: I64 = 0
+			for t < SLOTS_PER_GR {
+				var sb: I64 = 0
+				for sb < SUBBAND_COUNT {
+					state.sbTmp[sb] = state.hybridL[sb * SLOTS_PER_GR + t]
+					sb += 1
+				}
+				synthOffL = SynthSubbandCore(state.sbTmp.AsSlice(), state.synthVL.AsSlice(), synthOffL, state.pcmTmpL.AsSlice(), t * SUBBAND_COUNT)
+				var sb2: I64 = 0
+				for sb2 < SUBBAND_COUNT {
+					state.sbTmp[sb2] = state.hybridR[sb2 * SLOTS_PER_GR + t]
+					sb2 += 1
+				}
+				synthOffR = SynthSubbandCore(state.sbTmp.AsSlice(), state.synthVR.AsSlice(), synthOffR, state.pcmTmpR.AsSlice(), t * SUBBAND_COUNT)
+				t += 1
+			}
+			var s: I64 = 0
+			for s < MAX_SAMPLES_PER_GR {
+				outSamples.Push(SanitizeSample(state.pcmTmpL[s]))
+				outSamples.Push(SanitizeSample(state.pcmTmpR[s]))
+				s += 1
+			}
+		} else {
+			AntialiasCore(giL, state.xrL.AsSlice())
+			HybridImdctCore(giL, state.xrL.AsSlice(), state.overlapL.AsSlice(), state.imdctOut.AsSlice(), state.hybridL.AsSlice())
+			var t: I64 = 0
+			for t < SLOTS_PER_GR {
+				var sb: I64 = 0
+				for sb < SUBBAND_COUNT {
+					state.sbTmp[sb] = state.hybridL[sb * SLOTS_PER_GR + t]
+					sb += 1
+				}
+				synthOffL = SynthSubbandCore(state.sbTmp.AsSlice(), state.synthVL.AsSlice(), synthOffL, state.pcmTmpL.AsSlice(), t * SUBBAND_COUNT)
+				t += 1
+			}
+			var s: I64 = 0
+			for s < MAX_SAMPLES_PER_GR {
+				outSamples.Push(SanitizeSample(state.pcmTmpL[s]))
+				s += 1
+			}
+		}
+		gr += 1
+	}
+	FrameDecodeRes{ resLen: newResLen; synthOffL: synthOffL; synthOffR: synthOffR }
+}
+
+/// Decodes an MPEG-1 Layer III stream into an interleaved `audio.AudioBuffer` using default limits.
+pub fun DecodeMp3(data: Slice[U8]) -> audio.AudioBuffer ! Mp3Error {
+	DecodeMp3WithLimits(data, Mp3Limits.Default())
+}
+
+/// Decodes an MPEG-1 Layer III stream into an interleaved `audio.AudioBuffer`,
+/// enforcing all pre-allocation budgets in `limits`.
+pub fun DecodeMp3WithLimits(data: Slice[U8], limits: Mp3Limits) -> audio.AudioBuffer ! Mp3Error {
+	if limits.maxBytes < 0 || limits.maxDecodedSamples < 0 || limits.maxId3Bytes < 0 {
+		return .Err(MakeErr(.LimitExceeded, "limits must be non-negative"))
+	}
+	if data.Len() > limits.maxBytes {
+		return .Err(MakeErr(.LimitExceeded, "input exceeds maxBytes"))
+	}
+	let audioStart = match Id3v2TotalSize(data, limits) {
+		.Ok(off) => off
+		.Err(e) => {
+			return .Err(e)
+		}
+	}
+	let audioEnd = AudioEndOffset(data)
+	let firstPos = match FindNextFrame(data, audioStart, audioEnd) {
+		.Ok(p) => p
+		.Err(e) => {
+			return .Err(e)
+		}
+	}
+	let firstHdr = match ParseFrameHeader(data, firstPos) {
+		.Ok(h) => h
+		.Err(e) => {
+			return .Err(e)
+		}
+	}
+	let xing = ParseXingHeader(data, firstPos, firstHdr)
+	if xing.present && xing.hasFrames && xing.frames > 0 {
+		if !CheckSampleBudget(xing.frames, firstHdr.channels, limits.maxDecodedSamples) {
+			return .Err(MakeErr(.LimitExceeded, "declared VBR frame count exceeds maxDecodedSamples"))
+		}
+	}
+	var state = NewDecoderState()
+	let samples: List[F64] = []
+	var pos = firstPos
+	var framesDecoded: I64 = 0
+	var skippedXing = false
+	for pos + 4 <= audioEnd {
+		match ParseFrameHeader(data, pos) {
+			.Ok(hdr) => {
+				if pos + hdr.frameSize > audioEnd { break }
+				if hdr.channels != firstHdr.channels || hdr.sampleRate != firstHdr.sampleRate {
+					match FindNextFrame(data, pos + 1, audioEnd) {
+						.Ok(nextPos) => {
+							pos = nextPos
+						}
+						.Err(_) => {
+							break
+						}
+					}
+					continue
+				}
+				if !skippedXing && xing.present && pos == firstPos {
+					skippedXing = true
+					pos += hdr.frameSize
+					continue
+				}
+				let nextFrames = framesDecoded + 1
+				if !CheckSampleBudget(nextFrames, firstHdr.channels, limits.maxDecodedSamples) {
+					return .Err(MakeErr(.LimitExceeded, "decoded sample count exceeds maxDecodedSamples"))
+				}
+				let dRes = DecodeFrameCore(state, data, pos, hdr, samples)
+				state.resLen = dRes.resLen
+				state.synthOffL = dRes.synthOffL
+				state.synthOffR = dRes.synthOffR
+				framesDecoded = nextFrames
+				pos += hdr.frameSize
+			}
+			.Err(_) => {
+				match FindNextFrame(data, pos + 1, audioEnd) {
+					.Ok(nextPos) => {
+						pos = nextPos
+					}
+					.Err(_) => {
+						break
+					}
+				}
+			}
+		}
+	}
+	if framesDecoded == 0 {
+		return .Err(MakeErr(.InvalidFrame, "no decodable MPEG-1 Layer III audio frames found"))
+	}
+	.Ok(audio.AudioBuffer{
+		sampleRate: firstHdr.sampleRate
+		channels: firstHdr.channels
+		samples: samples
+	})
+}

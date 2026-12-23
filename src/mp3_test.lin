@@ -1,0 +1,755 @@
+@file:When(BuildTarget.IS_TEST)
+
+import audio
+import core.math
+import std.testing
+
+// ----------------------------------------------------------------------------
+// Deterministic MPEG-1 Layer III + ID3 test frame generators (zero external files)
+// ----------------------------------------------------------------------------
+
+fun PushBe32Test(out: List[U8], v: I64) {
+	out.Push((v >> 24 & 0xFF) as U8)
+	out.Push((v >> 16 & 0xFF) as U8)
+	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push((v & 0xFF) as U8)
+}
+
+fun PushSyncsafeTest(out: List[U8], v: I64) {
+	out.Push((v >> 21 & 0x7F) as U8)
+	out.Push((v >> 14 & 0x7F) as U8)
+	out.Push((v >> 7 & 0x7F) as U8)
+	out.Push((v & 0x7F) as U8)
+}
+
+fun PushAsciiStr(out: List[U8], s: String) {
+	let b = s.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		out.Push(b[i])
+		i += 1
+	}
+}
+
+fun PushBits(bits: List[I64], val: I64, count: I64) {
+	var i = count - 1
+	for i >= 0 {
+		bits.Push(val >> i & 1)
+		i -= 1
+	}
+}
+
+fun PackBits(bits: List[I64], byteCount: I64) -> List[U8] {
+	let out: List[U8] = []
+	var bi: I64 = 0
+	for bi < byteCount {
+		var byteVal: I64 = 0
+		var k: I64 = 0
+		for k < 8 {
+			let idx = bi * 8 + k
+			let bit = if idx < bits.Len() { bits[idx] } else { 0 }
+			byteVal = byteVal << 1 | bit & 1
+			k += 1
+		}
+		out.Push(byteVal as U8)
+		bi += 1
+	}
+	out
+}
+
+/// Encodes a valid MPEG-1 Layer III frame with deterministic Huffman table-1/count1-B payload.
+fun MakeMpeg1Frame(bitrateIdx: I64, srIdx: I64, channelMode: I64, modeExt: I64, globalGain: I64, shortBlock: Bool, mixedBlock: Bool, bigValuesPairs: I64, payloadPattern: U8) -> List[U8] {
+	let bitrateKbps = MPEG1_L3_BITRATES[bitrateIdx]
+	let sampleRate = MPEG1_SAMPLE_RATES[srIdx]
+	let frameSize = 144000 * bitrateKbps / sampleRate
+	let channels = if channelMode == 3 { 1 } else { 2 }
+	let sideLen = if channels == 1 { 17 } else { 32 }
+	let mainLen = frameSize - 4 - sideLen
+	let frame: List[U8] = []
+	// Header: sync 0xFFE, MPEG-1 (11), Layer III (01), no CRC (1)
+	frame.Push(0xFFu8)
+	frame.Push(0xFBu8)
+	frame.Push((bitrateIdx << 4 | srIdx << 2) as U8)
+	frame.Push((channelMode << 6 | modeExt << 4) as U8)
+	// Side info
+	let bits: List[I64] = []
+	PushBits(bits, 0, 9) // main_data_begin
+	if channels == 1 {
+		PushBits(bits, 0, 5) // private_bits
+		PushBits(bits, 0, 4) // scfsi ch0
+	} else {
+		PushBits(bits, 0, 3) // private_bits
+		PushBits(bits, 0, 4) // scfsi ch0
+		PushBits(bits, 0, 4) // scfsi ch1
+	}
+	let p23Bits = mainLen * 8 / (2 * channels)
+	var gr: I64 = 0
+	for gr < 2 {
+		var ch: I64 = 0
+		for ch < channels {
+			PushBits(bits, p23Bits, 12) // part2_3_length
+			PushBits(bits, bigValuesPairs, 9) // big_values
+			PushBits(bits, globalGain, 8) // global_gain
+			PushBits(bits, 0, 4) // scalefac_compress (slen1=0, slen2=0)
+			if shortBlock {
+				PushBits(bits, 1, 1) // window_switching_flag
+				PushBits(bits, 2, 2) // block_type = short
+				PushBits(bits, if mixedBlock { 1 } else { 0 }, 1) // mixed_block_flag
+				PushBits(bits, 1, 5) // table_select0 = T1
+				PushBits(bits, 2, 5) // table_select1 = T2
+				PushBits(bits, 0, 3) // subblock_gain0
+				PushBits(bits, 0, 3) // subblock_gain1
+				PushBits(bits, 0, 3) // subblock_gain2
+			} else {
+				PushBits(bits, 0, 1) // window_switching_flag
+				PushBits(bits, 1, 5) // table_select0 = T1
+				PushBits(bits, 2, 5) // table_select1 = T2
+				PushBits(bits, 5, 5) // table_select2 = T5
+				PushBits(bits, 4, 4) // region0_count
+				PushBits(bits, 3, 3) // region1_count
+			}
+			PushBits(bits, 0, 1) // preflag
+			PushBits(bits, 0, 1) // scalefac_scale
+			PushBits(bits, 1, 1) // count1table_select = B (fixed 4-bit)
+			ch += 1
+		}
+		gr += 1
+	}
+	let sideBytes = PackBits(bits, sideLen)
+	var i: I64 = 0
+	for i < sideBytes.Len() {
+		frame.Push(sideBytes[i])
+		i += 1
+	}
+	// Deterministic main_data payload
+	var m: I64 = 0
+	for m < mainLen {
+		let b = (payloadPattern as I64 + m * 17 & 0xFF) as U8
+		frame.Push(b)
+		m += 1
+	}
+	frame
+}
+
+fun AppendList(dst: List[U8], src: List[U8]) {
+	var i: I64 = 0
+	for i < src.Len() {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
+fun MakeXingFrame(srIdx: I64, channelMode: I64, declaredFrames: I64, declaredBytes: I64, isInfo: Bool) -> List[U8] {
+	let frame = MakeMpeg1Frame(9, srIdx, channelMode, 0, 180, false, false, 0, 0x00u8)
+	let channels = if channelMode == 3 { 1 } else { 2 }
+	let off = 4 + (if channels == 1 { 17 } else { 32 })
+	if isInfo {
+		frame[off] = 0x49u8 // I
+		frame[off + 1] = 0x6Eu8 // n
+		frame[off + 2] = 0x66u8 // f
+		frame[off + 3] = 0x6Fu8 // o
+	} else {
+		frame[off] = 0x58u8 // X
+		frame[off + 1] = 0x69u8 // i
+		frame[off + 2] = 0x6Eu8 // n
+		frame[off + 3] = 0x67u8 // g
+	}
+	frame[off + 4] = 0u8
+	frame[off + 5] = 0u8
+	frame[off + 6] = 0u8
+	frame[off + 7] = 0x03u8 // frames + bytes flags
+	frame[off + 8] = (declaredFrames >> 24 & 0xFF) as U8
+	frame[off + 9] = (declaredFrames >> 16 & 0xFF) as U8
+	frame[off + 10] = (declaredFrames >> 8 & 0xFF) as U8
+	frame[off + 11] = (declaredFrames & 0xFF) as U8
+	frame[off + 12] = (declaredBytes >> 24 & 0xFF) as U8
+	frame[off + 13] = (declaredBytes >> 16 & 0xFF) as U8
+	frame[off + 14] = (declaredBytes >> 8 & 0xFF) as U8
+	frame[off + 15] = (declaredBytes & 0xFF) as U8
+	frame
+}
+
+fun MakeVbriFrame(srIdx: I64, declaredFrames: I64, declaredBytes: I64) -> List[U8] {
+	let frame = MakeMpeg1Frame(9, srIdx, 0, 0, 180, false, false, 0, 0x00u8)
+	let off: I64 = 36
+	frame[off] = 0x56u8 // V
+	frame[off + 1] = 0x42u8 // B
+	frame[off + 2] = 0x52u8 // R
+	frame[off + 3] = 0x49u8 // I
+	frame[off + 10] = (declaredBytes >> 24 & 0xFF) as U8
+	frame[off + 11] = (declaredBytes >> 16 & 0xFF) as U8
+	frame[off + 12] = (declaredBytes >> 8 & 0xFF) as U8
+	frame[off + 13] = (declaredBytes & 0xFF) as U8
+	frame[off + 14] = (declaredFrames >> 24 & 0xFF) as U8
+	frame[off + 15] = (declaredFrames >> 16 & 0xFF) as U8
+	frame[off + 16] = (declaredFrames >> 8 & 0xFF) as U8
+	frame[off + 17] = (declaredFrames & 0xFF) as U8
+	frame
+}
+
+fun MakeId3v2Frame(major: I64, id: String, payload: List[U8], frameFlagsLo: I64) -> List[U8] {
+	let out: List[U8] = []
+	PushAsciiStr(out, id)
+	if major == 4 {
+		PushSyncsafeTest(out, payload.Len())
+	} else {
+		PushBe32Test(out, payload.Len())
+	}
+	out.Push(0u8)
+	out.Push(frameFlagsLo as U8)
+	AppendList(out, payload)
+	out
+}
+
+fun MakeId3v2Tag(major: I64, flags: I64, frames: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	out.Push(0x49u8) // I
+	out.Push(0x44u8) // D
+	out.Push(0x33u8) // 3
+	out.Push(major as U8)
+	out.Push(0u8)
+	out.Push(flags as U8)
+	PushSyncsafeTest(out, frames.Len())
+	AppendList(out, frames)
+	if major == 4 && flags & 0x10 != 0 {
+		out.Push(0x33u8) // 3
+		out.Push(0x44u8) // D
+		out.Push(0x49u8) // I
+		out.Push(4u8)
+		out.Push(0u8)
+		out.Push(flags as U8)
+		PushSyncsafeTest(out, frames.Len())
+	}
+	out
+}
+
+fun MakeId3v1Footer(title: String, artist: String, album: String, year: String) -> List[U8] {
+	let out: List[U8] = []
+	PushAsciiStr(out, "TAG")
+	let fields: List[String] = [title, artist, album, year]
+	let lens: List[I64] = [30, 30, 30, 4]
+	var fi: I64 = 0
+	for fi < 4 {
+		let bs = fields[fi].Bytes()
+		var i: I64 = 0
+		for i < lens[fi] {
+			if i < bs.Len() {
+				out.Push(bs[i])
+			} else {
+				out.Push(0u8)
+			}
+			i += 1
+		}
+		fi += 1
+	}
+	for out.Len() < 128 {
+		out.Push(0u8)
+	}
+	out
+}
+
+fun MakeApicPayload(mime: String, cover: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	out.Push(0u8) // Latin-1
+	PushAsciiStr(out, mime)
+	out.Push(0u8) // MIME NUL
+	out.Push(3u8) // Front cover
+	out.Push(0u8) // Empty description NUL
+	AppendList(out, cover)
+	out
+}
+
+fun MakeTextPayload(enc: U8, text: String) -> List[U8] {
+	let out: List[U8] = []
+	out.Push(enc)
+	PushAsciiStr(out, text)
+	out
+}
+
+fun MakeUtf16LeBomPayload(text: String) -> List[U8] {
+	let out: List[U8] = []
+	out.Push(1u8) // UTF-16 w/ BOM
+	out.Push(0xFFu8)
+	out.Push(0xFEu8)
+	let bs = text.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		out.Push(bs[i])
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun MakeMp3Stream(frameCount: I64, bitrateIdx: I64, srIdx: I64, channelMode: I64, modeExt: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < frameCount {
+		let f = MakeMpeg1Frame(bitrateIdx, srIdx, channelMode, modeExt, 180, false, false, 8, (0x35 + i * 7 & 0xFF) as U8)
+		AppendList(out, f)
+		i += 1
+	}
+	out
+}
+
+fun AssertAllFiniteAndBounded(t: ^testing.Test, buf: audio.AudioBuffer) {
+	var i: I64 = 0
+	for i < buf.samples.Len() {
+		let s = buf.samples[i]
+		t.Assert(math.IsFinite(s))
+		t.Assert(s >= -1.0 && s <= 1.0)
+		i += 1
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Layer 3 (placed FIRST per C19): 4-worker concurrent --race safety test
+// ----------------------------------------------------------------------------
+
+@Test
+fun TestConcurrentDecodeAndInspectRace(t: ^testing.Test) {
+	let mp3Data = MakeMp3Stream(2, 9, 0, 3, 0)
+	let frames: List[U8] = []
+	AppendList(frames, MakeId3v2Frame(4, "TIT2", MakeTextPayload(3u8, "RaceTrack"), 0))
+	AppendList(frames, MakeId3v2Frame(4, "TPE1", MakeTextPayload(3u8, "LinAudio"), 0))
+	let tagged: List[U8] = []
+	AppendList(tagged, MakeId3v2Tag(4, 0, frames))
+	AppendList(tagged, mp3Data)
+
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 (C19) — capacity-N token channel advances
+	// LinRaceSync epochs between high-allocation decode iterations without serializing workers.
+	let tokens = Channel[I64].New(4)
+	_ = tokens.TrySend(1)
+	_ = tokens.TrySend(2)
+	_ = tokens.TrySend(3)
+	_ = tokens.TrySend(4)
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let tk = tokens
+		tasks.Push(spawn {
+			var ok = true
+			let limits = Mp3Limits.Default()
+			var iter: I64 = 0
+			for iter < 8 {
+				let tok = match tk.TryRecv() {
+					.Ok(v) => v
+					_ => 0
+				}
+				match InspectMp3(tagged.AsSlice()) {
+					.Ok(info) => {
+						if info.sampleRate != 44100 || info.frameCount != 2 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match ParseId3(tagged.AsSlice(), limits) {
+					.Ok(tag) => {
+						if tag.title != "RaceTrack" || tag.artist != "LinAudio" {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match DecodeMp3WithLimits(tagged.AsSlice(), limits) {
+					.Ok(buf) => {
+						if buf.samples.Len() != 2304 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if tok != 0 {
+					_ = tk.TrySend(tok)
+				}
+				iter += 1
+			}
+			if ok {
+				1
+			} else {
+				0
+			}
+		})
+		w += 1
+	}
+	var passed: I64 = 0
+	var r: I64 = 0
+	for r < tasks.Len() {
+		passed += tasks[r].Join()
+		r += 1
+	}
+	t.Equal(passed, 4)
+}
+
+// ----------------------------------------------------------------------------
+// Layer 1: Functional correctness, ID3, Xing/VBRI, DSP & Huffman invariants
+// ----------------------------------------------------------------------------
+
+@Test
+fun TestInspectCbrAndVbrStreams(t: ^testing.Test) {
+	// CBR Mono 44.1kHz 128kbps
+	let mono = MakeMp3Stream(3, 9, 0, 3, 0)
+	match InspectMp3(mono.AsSlice()) {
+		.Ok(info) => {
+			t.Equal(info.sampleRate, 44100)
+			t.Equal(info.channels, 1)
+			t.Equal(info.bitrateKbps, 128)
+			t.Equal(info.frameCount, 3)
+			t.Assert(!info.isVbr)
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	// CBR Stereo 48kHz 192kbps
+	let stereo = MakeMp3Stream(2, 11, 1, 0, 0)
+	match InspectMp3(stereo.AsSlice()) {
+		.Ok(info) => {
+			t.Equal(info.sampleRate, 48000)
+			t.Equal(info.channels, 2)
+			t.Equal(info.bitrateKbps, 192)
+			t.Equal(info.frameCount, 2)
+			t.Assert(!info.isVbr)
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	// Xing VBR header
+	let xingStream = MakeXingFrame(0, 3, 120, 50000, false)
+	match InspectMp3(xingStream.AsSlice()) {
+		.Ok(info) => {
+			t.Equal(info.frameCount, 120)
+			t.Assert(info.isVbr)
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	// Info CBR header
+	let infoStream = MakeXingFrame(0, 3, 100, 41700, true)
+	match InspectMp3(infoStream.AsSlice()) {
+		.Ok(info) => {
+			t.Equal(info.frameCount, 100)
+			t.Assert(!info.isVbr)
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	// VBRI header
+	let vbriStream = MakeVbriFrame(1, 80, 48000)
+	match InspectMp3(vbriStream.AsSlice()) {
+		.Ok(info) => {
+			t.Equal(info.sampleRate, 48000)
+			t.Equal(info.frameCount, 80)
+			t.Assert(info.isVbr)
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	// Variable bitrate across consecutive frames without Xing
+	let vbr: List[U8] = []
+	AppendList(vbr, MakeMpeg1Frame(9, 2, 3, 0, 170, false, false, 4, 0x11u8))
+	AppendList(vbr, MakeMpeg1Frame(11, 2, 3, 0, 170, false, false, 4, 0x22u8))
+	match InspectMp3(vbr.AsSlice()) {
+		.Ok(info) => {
+			t.Equal(info.sampleRate, 32000)
+			t.Equal(info.frameCount, 2)
+			t.Equal(info.bitrateKbps, 160)
+			t.Assert(info.isVbr)
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestParseId3v23AndV24AndV1(t: ^testing.Test) {
+	let cover: List[U8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+	// ID3v2.3 with Latin-1 title, UTF-16LE artist, TYER, APIC
+	let f23: List[U8] = []
+	AppendList(f23, MakeId3v2Frame(3, "TIT2", MakeTextPayload(0u8, "Hello MP3"), 0))
+	AppendList(f23, MakeId3v2Frame(3, "TPE1", MakeUtf16LeBomPayload("LinArtist"), 0))
+	AppendList(f23, MakeId3v2Frame(3, "TYER", MakeTextPayload(0u8, "2026"), 0))
+	AppendList(f23, MakeId3v2Frame(3, "APIC", MakeApicPayload("image/png", cover), 0))
+	let stream23: List[U8] = []
+	AppendList(stream23, MakeId3v2Tag(3, 0, f23))
+	AppendList(stream23, MakeMp3Stream(1, 9, 0, 3, 0))
+	AppendList(stream23, MakeId3v1Footer("V1Title", "V1Artist", "V1Album", "1999"))
+
+	match ParseId3(stream23.AsSlice(), Mp3Limits.Default()) {
+		.Ok(tag) => {
+			t.Equal(tag.title, "Hello MP3")
+			t.Equal(tag.artist, "LinArtist")
+			t.Equal(tag.album, "V1Album") // filled from ID3v1 fallback
+			t.Equal(tag.year, "2026")
+			t.Equal(tag.coverBytes.Len(), 8)
+			t.Equal(tag.coverBytes[0], 0x89u8)
+		}
+		.Err(e) => t.Fail("unexpected ID3v2.3 error: " + e.ToString())
+	}
+
+	// ID3v2.4 with UTF-8, TDRC truncation to 4 chars, frame unsync, and footer flag
+	let f24: List[U8] = []
+	AppendList(f24, MakeId3v2Frame(4, "TIT2", MakeTextPayload(3u8, "Lin-V24"), 0))
+	AppendList(f24, MakeId3v2Frame(4, "TDRC", MakeTextPayload(3u8, "2026-12-23"), 0))
+	let unsyncedApic: List[U8] = [0x00u8, 0x69u8, 0x6Du8, 0x67u8, 0x00u8, 0x03u8, 0x00u8, 0xFFu8, 0x00u8, 0xD8u8]
+	AppendList(f24, MakeId3v2Frame(4, "APIC", unsyncedApic, 0x02))
+	let stream24 = MakeId3v2Tag(4, 0x10, f24)
+	match ParseId3(stream24.AsSlice(), Mp3Limits.Default()) {
+		.Ok(tag) => {
+			t.Equal(tag.title, "Lin-V24")
+			t.Equal(tag.year, "2026")
+			t.Equal(tag.coverBytes.Len(), 2)
+			t.Equal(tag.coverBytes[0], 0xFFu8)
+			t.Equal(tag.coverBytes[1], 0xD8u8)
+		}
+		.Err(e) => t.Fail("unexpected ID3v2.4 error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestDecodeMonoJointStereoShortAndMixed(t: ^testing.Test) {
+	// Mono long block with non-zero Huffman payload
+	let mono = MakeMp3Stream(2, 9, 0, 3, 0)
+	match DecodeMp3(mono.AsSlice()) {
+		.Ok(buf) => {
+			t.Equal(buf.sampleRate, 44100)
+			t.Equal(buf.channels, 1)
+			t.Equal(buf.FrameCount(), 2304)
+			t.Equal(buf.samples.Len(), 2304)
+			AssertAllFiniteAndBounded(t, buf)
+		}
+		.Err(e) => t.Fail("unexpected mono decode error: " + e.ToString())
+	}
+
+	// Joint stereo (M/S + Intensity modeExt=3)
+	let jstereo = MakeMp3Stream(2, 10, 1, 1, 3)
+	match DecodeMp3(jstereo.AsSlice()) {
+		.Ok(buf) => {
+			t.Equal(buf.sampleRate, 48000)
+			t.Equal(buf.channels, 2)
+			t.Equal(buf.FrameCount(), 2304)
+			t.Equal(buf.samples.Len(), 4608)
+			AssertAllFiniteAndBounded(t, buf)
+		}
+		.Err(e) => t.Fail("unexpected stereo decode error: " + e.ToString())
+	}
+
+	// Short block + mixed block frames
+	let shortMixed: List[U8] = []
+	AppendList(shortMixed, MakeMpeg1Frame(9, 0, 3, 0, 175, true, false, 6, 0x55u8))
+	AppendList(shortMixed, MakeMpeg1Frame(9, 0, 3, 0, 175, true, true, 6, 0xAAu8))
+	match DecodeMp3(shortMixed.AsSlice()) {
+		.Ok(buf) => {
+			t.Equal(buf.FrameCount(), 2304)
+			AssertAllFiniteAndBounded(t, buf)
+		}
+		.Err(e) => t.Fail("unexpected short/mixed decode error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestHuffmanTriesAndDspHelpers(t: ^testing.Test) {
+	// Verify every distinct Huffman trie decodes a zero-filled bitstring to a valid in-range leaf
+	let tableIds: List[I64] = [1, 2, 3, 5, 6, 7, 10, 16]
+	let buf: List[U8] = [0x00u8, 0x00u8, 0xFFu8, 0xFFu8]
+	let dst: List[I64] = [0, 0, 0, 0]
+	var i: I64 = 0
+	for i < tableIds.Len() {
+		let tid = tableIds[i]
+		let trie = HuffTrieById(tid)
+		let r = DecodeTrieSymbolVal(buf.AsSlice(), 0, 32, trie)
+		t.Assert(r.value >= 0)
+		t.Assert(r.pos > 0 && r.pos <= 16)
+		let nextPos = DecodeBigValuesPair(buf.AsSlice(), 0, 32, tid, dst.AsSlice(), 0)
+		t.Assert(nextPos > 0)
+		i += 1
+	}
+	// Count1 A & B
+	let pA = DecodeCount1Quad(buf.AsSlice(), 0, 32, 0, dst.AsSlice(), 0)
+	t.Assert(pA > 0)
+	let pB = DecodeCount1Quad(buf.AsSlice(), 0, 32, 1, dst.AsSlice(), 0)
+	t.Assert(pB >= 4)
+	t.Equal(dst[0], 1) // bits 0..3 = 0000 inverted -> 1,1,1,1; sign bits 4..7 = 0000 -> +1
+	// Second byte of 0xFF with bits 4..7 = 1111 sets all signs negative on next quad
+	let negBuf: List[U8] = [0x0Fu8]
+	let pB2 = DecodeCount1Quad(negBuf.AsSlice(), 0, 8, 1, dst.AsSlice(), 0)
+	t.Equal(pB2, 8)
+	t.Equal(dst[0], -1)
+
+	// FastExp2Quarter & FastCos accuracy
+	var q: I64 = -16
+	for q <= 16 {
+		let got = FastExp2Quarter(q)
+		let want = math.Pow(2.0, q as F64 * 0.25)
+		t.Assert(math.Abs(got - want) <= want * 1e-9 + 1e-12)
+		q += 1
+	}
+	t.Assert(math.Abs(FastCos64(13) - math.Cos(math.PI * 13.0 / 64.0)) < 1e-9)
+	t.Assert(math.Abs(FastCos72(47) - math.Cos(math.PI * 47.0 / 72.0)) < 1e-9)
+
+	// SanitizeSample bounds
+	let nanVal = math.Sqrt(-1.0)
+	t.Equal(SanitizeSample(nanVal), 0.0)
+	t.Equal(SanitizeSample(2.5), 1.0)
+	t.Equal(SanitizeSample(-2.5), -1.0)
+	t.Equal(SanitizeSample(0.25), 0.25)
+}
+
+// ----------------------------------------------------------------------------
+// Layer 2: Adversarial & security matrix
+// ----------------------------------------------------------------------------
+
+@Test
+fun TestCorruptFrameResyncAndForgedXingBudget(t: ^testing.Test) {
+	let garbage: List[U8] = [0x12u8, 0xFFu8, 0x00u8, 0x99u8, 0xFFu8, 0xE0u8, 0xF0u8, 0x00u8, 0xABu8]
+	let f1 = MakeMpeg1Frame(9, 0, 3, 0, 175, false, false, 4, 0x21u8)
+	let f2 = MakeMpeg1Frame(9, 0, 3, 0, 175, false, false, 4, 0x42u8)
+	let stream: List[U8] = []
+	AppendList(stream, garbage)
+	AppendList(stream, f1)
+	AppendList(stream, garbage)
+	AppendList(stream, f2)
+	match DecodeMp3(stream.AsSlice()) {
+		.Ok(buf) => {
+			t.Equal(buf.FrameCount(), 2304)
+			AssertAllFiniteAndBounded(t, buf)
+		}
+		.Err(e) => t.Fail("resync failed: " + e.ToString())
+	}
+
+	// Forged Xing frame declaring 1,000,000 frames must fail immediately with LimitExceeded
+	let forged = MakeXingFrame(0, 0, 1000000, 100000000, false)
+	let tightLimits = Mp3Limits{ maxBytes: 100000; maxDecodedSamples: 48000; maxId3Bytes: 4096 }
+	var gotLimit = false
+	match DecodeMp3WithLimits(forged.AsSlice(), tightLimits) {
+		.Ok(_) => t.Fail("expected LimitExceeded for forged Xing frame count")
+		.Err(e) => {
+			match e.kind {
+				.LimitExceeded => {
+					gotLimit = true
+				}
+				_ => t.Fail("expected LimitExceeded, got: " + e.ToString())
+			}
+		}
+	}
+	t.Assert(gotLimit)
+}
+
+@Test
+fun TestBudgetBoundariesAndInvalidId3Syncsafe(t: ^testing.Test) {
+	let oneFrame = MakeMpeg1Frame(9, 0, 3, 0, 175, false, false, 4, 0x12u8)
+	// Exact sample limit passes (1152), limit-1 fails (1151)
+	let exactSamples = Mp3Limits{ maxBytes: oneFrame.Len(); maxDecodedSamples: 1152; maxId3Bytes: 1024 }
+	match DecodeMp3WithLimits(oneFrame.AsSlice(), exactSamples) {
+		.Ok(buf) => t.Equal(buf.samples.Len(), 1152)
+		.Err(e) => t.Fail("exact boundary should succeed: " + e.ToString())
+	}
+	let overSamples = Mp3Limits{ maxBytes: oneFrame.Len(); maxDecodedSamples: 1151; maxId3Bytes: 1024 }
+	var failedSamples = false
+	match DecodeMp3WithLimits(oneFrame.AsSlice(), overSamples) {
+		.Ok(_) => t.Fail("expected LimitExceeded at maxDecodedSamples - 1")
+		.Err(e) => {
+			match e.kind {
+				.LimitExceeded => {
+					failedSamples = true
+				}
+				_ => t.Fail("wrong error kind: " + e.ToString())
+			}
+		}
+	}
+	t.Assert(failedSamples)
+
+	// maxBytes boundary
+	let overBytes = Mp3Limits{
+		maxBytes: oneFrame.Len() - 1
+		maxDecodedSamples: 48000
+		maxId3Bytes: 1024
+	}
+	var failedBytes = false
+	match DecodeMp3WithLimits(oneFrame.AsSlice(), overBytes) {
+		.Ok(_) => t.Fail("expected LimitExceeded at maxBytes - 1")
+		.Err(e) => {
+			match e.kind {
+				.LimitExceeded => {
+					failedBytes = true
+				}
+				_ => t.Fail("wrong error kind: " + e.ToString())
+			}
+		}
+	}
+	t.Assert(failedBytes)
+
+	// Invalid ID3v2 syncsafe byte (MSB 0x80 set)
+	let badSync: List[U8] = [0x49u8, 0x44u8, 0x33u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x80u8, 0x01u8]
+	var gotInvalidId3 = false
+	match ParseId3(badSync.AsSlice(), Mp3Limits.Default()) {
+		.Ok(_) => t.Fail("expected InvalidId3 for MSB-set syncsafe byte")
+		.Err(e) => {
+			match e.kind {
+				.InvalidId3 => {
+					gotInvalidId3 = true
+				}
+				_ => t.Fail("wrong error kind: " + e.ToString())
+			}
+		}
+	}
+	t.Assert(gotInvalidId3)
+
+	// Unsupported MPEG-2 Layer III frame header
+	let mpeg2: List[U8] = [0xFFu8, 0xF3u8, 0x90u8, 0xC0u8, 0x00u8, 0x00u8]
+	var gotUnsupported = false
+	match InspectMp3(mpeg2.AsSlice()) {
+		.Ok(_) => t.Fail("expected UnsupportedFormat for MPEG-2")
+		.Err(e) => {
+			match e.kind {
+				.UnsupportedFormat => {
+					gotUnsupported = true
+				}
+				_ => t.Fail("wrong error kind: " + e.ToString())
+			}
+		}
+	}
+	t.Assert(gotUnsupported)
+
+	// Empty input -> InvalidFrame
+	let empty: List[U8] = []
+	var gotInvalidFrame = false
+	match DecodeMp3(empty.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidFrame for empty input")
+		.Err(e) => {
+			match e.kind {
+				.InvalidFrame => {
+					gotInvalidFrame = true
+				}
+				_ => t.Fail("wrong error kind: " + e.ToString())
+			}
+		}
+	}
+	t.Assert(gotInvalidFrame)
+}
+
+@Test
+fun TestMultiFrameResyncStress(t: ^testing.Test) {
+	let stream: List[U8] = []
+	let junk: List[U8] = [0xAAu8, 0xBBu8, 0xFFu8, 0x00u8, 0xCCu8]
+	var i: I64 = 0
+	for i < 24 {
+		if i % 6 == 0 {
+			AppendList(stream, junk)
+		}
+		AppendList(stream, MakeMpeg1Frame(9, 0, 3, 0, 170, false, false, 6, (i * 19 & 0xFF) as U8))
+		i += 1
+	}
+	match DecodeMp3(stream.AsSlice()) {
+		.Ok(buf) => {
+			t.Equal(buf.FrameCount(), 24 * 1152)
+			AssertAllFiniteAndBounded(t, buf)
+		}
+		.Err(e) => t.Fail("stress resync decode failed: " + e.ToString())
+	}
+}

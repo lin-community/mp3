@@ -1,0 +1,151 @@
+//! Public types, error definitions, limits, and internal MPEG-1 Layer III structures.
+
+/// Classification of errors returned by MP3 inspection, ID3 parsing, and decoding.
+pub enum Mp3ErrorKind {
+	InvalidFrame
+	UnsupportedFormat
+	InvalidId3
+	LimitExceeded
+}
+
+/// Structured error returned by all public `mp3` entry points.
+pub struct Mp3Error {
+	pub kind: Mp3ErrorKind
+	pub message: String
+}
+
+def Mp3Error {
+	/// Returns a formatted diagnostic string including error kind and detail.
+	pub fun Message(self) -> String {
+		let prefix = match self.kind {
+			.InvalidFrame => "invalid frame"
+			.UnsupportedFormat => "unsupported format"
+			.InvalidId3 => "invalid id3"
+			.LimitExceeded => "limit exceeded"
+		}
+		"mp3: " + prefix + ": " + self.message
+	}
+}
+
+def Mp3Error: ToString {
+	pub fun ToString(self) -> String {
+		self.Message()
+	}
+}
+
+fun MakeErr(kind: Mp3ErrorKind, message: String) -> Mp3Error {
+	Mp3Error{ kind: kind; message: message }
+}
+
+/// Pre-allocation resource budgets enforced before parsing headers or allocating PCM output.
+pub struct Mp3Limits {
+	pub maxBytes: I64 = 67108864
+	pub maxDecodedSamples: I64 = 48000000
+	pub maxId3Bytes: I64 = 8388608
+}
+
+def Mp3Limits {
+	/// Returns the default safety limits (64 MiB input, 48M samples, 8 MiB ID3).
+	pub fun Default() -> Mp3Limits {
+		Mp3Limits{}
+	}
+}
+
+/// Metadata extracted from ID3v2.3/v2.4 and/or ID3v1/v1.1 tags.
+pub struct Id3Tag {
+	pub title: String = ""
+	pub artist: String = ""
+	pub album: String = ""
+	pub year: String = ""
+	pub coverBytes: List[U8] = []
+}
+
+/// Summary information discovered by inspecting an MPEG-1 Layer III bitstream.
+pub struct Mp3Info {
+	pub sampleRate: I64
+	pub channels: I64
+	pub bitrateKbps: I64
+	pub frameCount: I64
+	pub isVbr: Bool
+}
+
+// ----------------------------------------------------------------------------
+// Internal MPEG-1 Layer III header and granule descriptors
+// ----------------------------------------------------------------------------
+
+struct FrameHeader {
+	sampleRate: I64
+	sampleRateIdx: I64
+	bitrateKbps: I64
+	bitrateIdx: I64
+	padding: I64
+	frameSize: I64
+	channels: I64
+	channelMode: I64
+	modeExt: I64
+	hasCrc: Bool
+	sideInfoSize: I64
+}
+
+struct XingInfo {
+	present: Bool
+	isVbr: Bool
+	hasFrames: Bool
+	hasBytes: Bool
+	frames: I64
+	bytes: I64
+}
+
+struct GranuleInfo {
+	part23Length: I64
+	bigValues: I64
+	globalGain: I64
+	scalefacCompress: I64
+	windowSwitching: Bool
+	blockType: I64
+	mixedBlock: Bool
+	tableSelect0: I64
+	tableSelect1: I64
+	tableSelect2: I64
+	subblockGain0: I64
+	subblockGain1: I64
+	subblockGain2: I64
+	region0Count: I64
+	region1Count: I64
+	preflag: Bool
+	scalefacScale: I64
+	count1TableSelect: I64
+}
+
+fun EmptyGranuleInfo() -> GranuleInfo {
+	GranuleInfo{
+		part23Length: 0
+		bigValues: 0
+		globalGain: 0
+		scalefacCompress: 0
+		windowSwitching: false
+		blockType: 0
+		mixedBlock: false
+		tableSelect0: 0
+		tableSelect1: 0
+		tableSelect2: 0
+		subblockGain0: 0
+		subblockGain1: 0
+		subblockGain2: 0
+		region0Count: 0
+		region1Count: 0
+		preflag: false
+		scalefacScale: 0
+		count1TableSelect: 0
+	}
+}
+
+struct SideInfo {
+	mainDataBegin: I64
+	scfsi0: I64
+	scfsi1: I64
+	gr0Ch0: GranuleInfo
+	gr0Ch1: GranuleInfo
+	gr1Ch0: GranuleInfo
+	gr1Ch1: GranuleInfo
+}

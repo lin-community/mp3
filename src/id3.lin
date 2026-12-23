@@ -1,0 +1,393 @@
+//! ID3v1/v1.1 and ID3v2.3/v2.4 metadata tag parser with strict syncsafe and size budgets.
+
+const ID3V1_SIZE: I64 = 128
+const ID3V2_HEADER_SIZE: I64 = 10
+
+/// Decodes a 28-bit ID3v2 syncsafe integer from `data[off..off+4]`.
+/// Rejects any byte with bit 7 set (`0x80`).
+fun ReadSyncsafeU32(data: Slice[U8], off: I64) -> I64 ! Mp3Error {
+	if off < 0 || off + 4 > data.Len() {
+		return .Err(MakeErr(.InvalidId3, "truncated syncsafe integer"))
+	}
+	let b0 = data[off] as I64
+	let b1 = data[off + 1] as I64
+	let b2 = data[off + 2] as I64
+	let b3 = data[off + 3] as I64
+	if b0 & 0x80 != 0 || b1 & 0x80 != 0 || b2 & 0x80 != 0 || b3 & 0x80 != 0 {
+		return .Err(MakeErr(.InvalidId3, "invalid syncsafe byte (MSB must be zero)"))
+	}
+	.Ok(b0 << 21 | b1 << 14 | b2 << 7 | b3)
+}
+
+fun ReadId3BeU32(data: Slice[U8], off: I64) -> I64 {
+	let b0 = data[off] as I64
+	let b1 = data[off + 1] as I64
+	let b2 = data[off + 2] as I64
+	let b3 = data[off + 3] as I64
+	b0 << 24 | b1 << 16 | b2 << 8 | b3
+}
+
+fun HasId3v2Header(data: Slice[U8]) -> Bool {
+	data.Len() >= ID3V2_HEADER_SIZE && data[0] == 0x49u8 && data[1] == 0x44u8 && data[2] == 0x33u8
+}
+
+fun HasId3v1Footer(data: Slice[U8]) -> Bool {
+	if data.Len() < ID3V1_SIZE { return false }
+	let off = data.Len() - ID3V1_SIZE
+	data[off] == 0x54u8 && data[off + 1] == 0x41u8 && data[off + 2] == 0x47u8
+}
+
+/// Returns the total byte span consumed by a leading ID3v2 tag (including header and optional footer).
+/// Returns `0` if no ID3v2 header is present. Validates syncsafe bytes and `limits.maxId3Bytes`.
+fun Id3v2TotalSize(data: Slice[U8], limits: Mp3Limits) -> I64 ! Mp3Error {
+	if limits.maxId3Bytes < 0 {
+		return .Err(MakeErr(.LimitExceeded, "maxId3Bytes must be non-negative"))
+	}
+	if !HasId3v2Header(data) { return .Ok(0) }
+	let major = data[3] as I64
+	let flags = data[5] as I64
+	let bodySize = match ReadSyncsafeU32(data, 6) {
+		.Ok(v) => v
+		.Err(e) => {
+			return .Err(e)
+		}
+	}
+	let footerSize = if major == 4 && flags & 0x10 != 0 { 10 } else { 0 }
+	if bodySize > limits.maxId3Bytes || ID3V2_HEADER_SIZE + footerSize > limits.maxId3Bytes - bodySize {
+		return .Err(MakeErr(.LimitExceeded, "ID3v2 tag exceeds maxId3Bytes"))
+	}
+	let total = ID3V2_HEADER_SIZE + bodySize + footerSize
+	if total > data.Len() {
+		return .Err(MakeErr(.InvalidId3, "ID3v2 tag size exceeds input buffer"))
+	}
+	.Ok(total)
+}
+
+fun RemoveUnsync(src: Slice[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i = start
+	for i < end {
+		let b = src[i]
+		out.Push(b)
+		if b == 0xFFu8 && i + 1 < end && src[i + 1] == 0x00u8 {
+			i += 2
+		} else {
+			i += 1
+		}
+	}
+	out
+}
+
+fun CopySliceRange(src: Slice[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i = start
+	for i < end {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun PushUtf8CodePoint(sb: StringBuilder, cp: I64) {
+	if cp < 0 || cp > 0x10FFFF {
+		sb.AppendByte(0xEFu8)
+		sb.AppendByte(0xBFu8)
+		sb.AppendByte(0xBDu8)
+	} else if cp < 0x80 {
+		sb.AppendByte(cp as U8)
+	} else if cp < 0x800 {
+		sb.AppendByte((0xC0 | cp >> 6) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else if cp < 0x10000 {
+		sb.AppendByte((0xE0 | cp >> 12) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else {
+		sb.AppendByte((0xF0 | cp >> 18) as U8)
+		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	}
+}
+
+fun DecodeLatin1(bytes: Slice[U8], start: I64, end: I64) -> String {
+	var e = end
+	for e > start && bytes[e - 1] == 0u8 {
+		e -= 1
+	}
+	let sb = StringBuilder.New()
+	var i = start
+	for i < e {
+		let b = bytes[i] as I64
+		if b == 0 { break }
+		PushUtf8CodePoint(sb, b)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun DecodeUtf8Trim(bytes: Slice[U8], start: I64, end: I64) -> String {
+	var e = end
+	for e > start && bytes[e - 1] == 0u8 {
+		e -= 1
+	}
+	let sb = StringBuilder.New()
+	var i = start
+	for i < e {
+		let b = bytes[i]
+		if b == 0u8 { break }
+		sb.AppendByte(b)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun DecodeUtf16(bytes: Slice[U8], start: I64, end: I64, defaultBigEndian: Bool) -> String {
+	var pos = start
+	var bigEndian = defaultBigEndian
+	if pos + 2 <= end {
+		let b0 = bytes[pos]
+		let b1 = bytes[pos + 1]
+		if b0 == 0xFFu8 && b1 == 0xFEu8 {
+			bigEndian = false
+			pos += 2
+		} else if b0 == 0xFEu8 && b1 == 0xFFu8 {
+			bigEndian = true
+			pos += 2
+		}
+	}
+	let sb = StringBuilder.New()
+	for pos + 1 < end {
+		let u = if bigEndian { bytes[pos] as I64 << 8 | bytes[pos + 1] as I64 } else { bytes[pos] as I64 | bytes[pos + 1] as I64 << 8 }
+		pos += 2
+		if u == 0 { break }
+		if u >= 0xD800 && u <= 0xDBFF && pos + 1 < end {
+			let lo = if bigEndian { bytes[pos] as I64 << 8 | bytes[pos + 1] as I64 } else { bytes[pos] as I64 | bytes[pos + 1] as I64 << 8 }
+			if lo >= 0xDC00 && lo <= 0xDFFF {
+				let cp = 0x10000 + (u - 0xD800 << 10) + (lo - 0xDC00)
+				PushUtf8CodePoint(sb, cp)
+				pos += 2
+			} else {
+				PushUtf8CodePoint(sb, 0xFFFD)
+			}
+		} else if u >= 0xDC00 && u <= 0xDFFF {
+			PushUtf8CodePoint(sb, 0xFFFD)
+		} else {
+			PushUtf8CodePoint(sb, u)
+		}
+	}
+	sb.Build()
+}
+
+fun DecodeId3Text(payload: Slice[U8]) -> String {
+	if payload.Len() == 0 { return "" }
+	let enc = payload[0] as I64
+	if enc == 0 {
+		DecodeLatin1(payload, 1, payload.Len())
+	} else if enc == 1 {
+		DecodeUtf16(payload, 1, payload.Len(), false)
+	} else if enc == 2 {
+		DecodeUtf16(payload, 1, payload.Len(), true)
+	} else if enc == 3 {
+		DecodeUtf8Trim(payload, 1, payload.Len())
+	} else {
+		DecodeLatin1(payload, 1, payload.Len())
+	}
+}
+
+fun FrameIdEquals(buf: Slice[U8], off: I64, c0: U8, c1: U8, c2: U8, c3: U8) -> Bool {
+	buf[off] == c0 && buf[off + 1] == c1 && buf[off + 2] == c2 && buf[off + 3] == c3
+}
+
+fun ParseApicCover(payload: Slice[U8], maxBytes: I64) -> List[U8] ! Mp3Error {
+	let empty: List[U8] = []
+	if payload.Len() < 4 { return .Ok(empty) }
+	let enc = payload[0] as I64
+	var pos: I64 = 1
+	// Skip NUL-terminated ASCII MIME type.
+	for pos < payload.Len() && payload[pos] != 0u8 {
+		pos += 1
+	}
+	if pos >= payload.Len() { return .Ok(empty) }
+	pos += 1 // Skip MIME NUL.
+	if pos >= payload.Len() { return .Ok(empty) }
+	pos += 1 // Skip picture type byte.
+	// Skip NUL-terminated description (double-NUL for UTF-16).
+	if enc == 1 || enc == 2 {
+		for pos + 1 < payload.Len() {
+			if payload[pos] == 0u8 && payload[pos + 1] == 0u8 {
+				pos += 2
+				break
+			}
+			pos += 2
+		}
+	} else {
+		for pos < payload.Len() && payload[pos] != 0u8 {
+			pos += 1
+		}
+		if pos < payload.Len() {
+			pos += 1
+		}
+	}
+	if pos >= payload.Len() { return .Ok(empty) }
+	let coverLen = payload.Len() - pos
+	if coverLen > maxBytes {
+		return .Err(MakeErr(.LimitExceeded, "APIC cover exceeds maxId3Bytes"))
+	}
+	.Ok(CopySliceRange(payload, pos, payload.Len()))
+}
+
+fun DecodeId3v1Field(data: Slice[U8], start: I64, len: I64) -> String {
+	var end = start + len
+	for end > start && (data[end - 1] == 0u8 || data[end - 1] == 0x20u8) {
+		end -= 1
+	}
+	DecodeLatin1(data, start, end)
+}
+
+fun ApplyId3v1(data: Slice[U8], tag: Id3Tag) -> Id3Tag {
+	if !HasId3v1Footer(data) { return tag }
+	let off = data.Len() - ID3V1_SIZE
+	let title = if tag.title.Len() == 0 { DecodeId3v1Field(data, off + 3, 30) } else { tag.title }
+	let artist = if tag.artist.Len() == 0 { DecodeId3v1Field(data, off + 33, 30) } else { tag.artist }
+	let album = if tag.album.Len() == 0 { DecodeId3v1Field(data, off + 63, 30) } else { tag.album }
+	let year = if tag.year.Len() == 0 { DecodeId3v1Field(data, off + 93, 4) } else { tag.year }
+	Id3Tag{
+		title: title
+		artist: artist
+		album: album
+		year: year
+		coverBytes: tag.coverBytes
+	}
+}
+
+/// Parses ID3v2.3/v2.4 metadata (with ID3v1/v1.1 fallback) and cover art bytes.
+/// Enforces strict syncsafe integer validation and `limits.maxId3Bytes`.
+pub fun ParseId3(data: Slice[U8], limits: Mp3Limits) -> Id3Tag ! Mp3Error {
+	if limits.maxBytes < 0 || limits.maxId3Bytes < 0 {
+		return .Err(MakeErr(.LimitExceeded, "limits must be non-negative"))
+	}
+	if data.Len() > limits.maxBytes {
+		return .Err(MakeErr(.LimitExceeded, "input exceeds maxBytes"))
+	}
+	var tag = Id3Tag{}
+	if HasId3v2Header(data) {
+		let major = data[3] as I64
+		let flags = data[5] as I64
+		let bodySize = match ReadSyncsafeU32(data, 6) {
+			.Ok(v) => v
+			.Err(e) => {
+				return .Err(e)
+			}
+		}
+		if major != 3 && major != 4 {
+			return .Err(MakeErr(.InvalidId3, "unsupported ID3v2 major version: " + major.ToString()))
+		}
+		let footerSize = if major == 4 && flags & 0x10 != 0 { 10 } else { 0 }
+		if bodySize > limits.maxId3Bytes || ID3V2_HEADER_SIZE + footerSize > limits.maxId3Bytes - bodySize {
+			return .Err(MakeErr(.LimitExceeded, "ID3v2 tag exceeds maxId3Bytes"))
+		}
+		let bodyEnd = ID3V2_HEADER_SIZE + bodySize
+		if bodyEnd + footerSize > data.Len() {
+			return .Err(MakeErr(.InvalidId3, "ID3v2 tag truncated"))
+		}
+		let tagUnsync = flags & 0x80 != 0
+		let hasExtHeader = flags & 0x40 != 0
+		let bodyBuf = if tagUnsync && major == 3 { RemoveUnsync(data, ID3V2_HEADER_SIZE, bodyEnd) } else { CopySliceRange(data, ID3V2_HEADER_SIZE, bodyEnd) }
+		let body = bodyBuf.AsSlice()
+		var pos: I64 = 0
+		if hasExtHeader {
+			if body.Len() < 4 {
+				return .Err(MakeErr(.InvalidId3, "truncated ID3v2 extended header"))
+			}
+			let extSize = if major == 4 {
+				match ReadSyncsafeU32(body, 0) {
+					.Ok(v) => v
+					.Err(e) => {
+						return .Err(e)
+					}
+				}
+			} else {
+				4 + ReadId3BeU32(body, 0)
+			}
+			if extSize < 4 || extSize > body.Len() {
+				return .Err(MakeErr(.InvalidId3, "invalid ID3v2 extended header size"))
+			}
+			pos = extSize
+		}
+		for pos + 10 <= body.Len() {
+			// Zero padding ends frame iteration.
+			if body[pos] == 0u8 && body[pos + 1] == 0u8 && body[pos + 2] == 0u8 && body[pos + 3] == 0u8 {
+				break
+			}
+			let frameSize = if major == 4 {
+				match ReadSyncsafeU32(body, pos + 4) {
+					.Ok(v) => v
+					.Err(e) => {
+						return .Err(e)
+					}
+				}
+			} else {
+				ReadId3BeU32(body, pos + 4)
+			}
+			if frameSize < 0 || frameSize > limits.maxId3Bytes {
+				return .Err(MakeErr(.LimitExceeded, "ID3v2 frame size exceeds maxId3Bytes"))
+			}
+			let frameFlagsLo = body[pos + 9] as I64
+			let dataStart = pos + 10
+			if frameSize > body.Len() - dataStart {
+				return .Err(MakeErr(.InvalidId3, "ID3v2 frame exceeds tag body"))
+			}
+			let dataEnd = dataStart + frameSize
+			let frameUnsync = major == 4 && (frameFlagsLo & 0x02 != 0 || tagUnsync)
+			let hasDataLen = major == 4 && frameFlagsLo & 0x01 != 0
+			var pStart = dataStart
+			if hasDataLen {
+				if frameSize < 4 {
+					return .Err(MakeErr(.InvalidId3, "truncated ID3v2.4 data length indicator"))
+				}
+				match ReadSyncsafeU32(body, dataStart) {
+					.Ok(_) => {}
+					.Err(e) => {
+						return .Err(e)
+					}
+				}
+				pStart += 4
+			}
+			let isTitle = FrameIdEquals(body, pos, 0x54u8, 0x49u8, 0x54u8, 0x32u8)
+			let isArtist = FrameIdEquals(body, pos, 0x54u8, 0x50u8, 0x45u8, 0x31u8)
+			let isAlbum = FrameIdEquals(body, pos, 0x54u8, 0x41u8, 0x4Cu8, 0x42u8)
+			let isYear = FrameIdEquals(body, pos, 0x54u8, 0x59u8, 0x45u8, 0x52u8) || FrameIdEquals(body, pos, 0x54u8, 0x44u8, 0x52u8, 0x43u8)
+			let isApic = FrameIdEquals(body, pos, 0x41u8, 0x50u8, 0x49u8, 0x43u8)
+			if isTitle || isArtist || isAlbum || isYear || isApic {
+				let framePayloadBuf = if frameUnsync { RemoveUnsync(body, pStart, dataEnd) } else { CopySliceRange(body, pStart, dataEnd) }
+				let framePayload = framePayloadBuf.AsSlice()
+				if isTitle {
+					tag.title = DecodeId3Text(framePayload)
+				} else if isArtist {
+					tag.artist = DecodeId3Text(framePayload)
+				} else if isAlbum {
+					tag.album = DecodeId3Text(framePayload)
+				} else if isYear {
+					let y = DecodeId3Text(framePayload)
+					if y.Len() >= 4 {
+						tag.year = String.FromBytes(y.Bytes()[0..4])
+					} else {
+						tag.year = y
+					}
+				} else if isApic && tag.coverBytes.Len() == 0 {
+					match ParseApicCover(framePayload, limits.maxId3Bytes) {
+						.Ok(bytes) => {
+							tag.coverBytes = bytes
+						}
+						.Err(e) => {
+							return .Err(e)
+						}
+					}
+				}
+			}
+			pos = dataEnd
+		}
+	}
+	.Ok(ApplyId3v1(data, tag))
+}

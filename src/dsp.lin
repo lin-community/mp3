@@ -1,0 +1,379 @@
+//! `@NoGC` MPEG-1 Layer III DSP kernels: requantization, joint stereo, antialiasing, hybrid IMDCT, and PQMF synthesis.
+
+import core.math
+
+const MAX_SAMPLES_PER_GR: I64 = 576
+const SUBBAND_COUNT: I64 = 32
+const SLOTS_PER_GR: I64 = 18
+
+/// Fast exact `cos(pi * n / 72)` via `.rodata` symmetry table (zero trig calls in IMDCT36).
+@NoGC
+fun FastCos72(n: I64) -> F64 {
+	var r = n % 144
+	if r < 0 {
+		r += 144
+	}
+	if r < 72 {
+		COS_PI_72[r]
+	} else {
+		-COS_PI_72[r - 72]
+	}
+}
+
+/// Fast exact `cos(pi * n / 64)` via `.rodata` symmetry table (zero trig calls in PQMF).
+@NoGC
+fun FastCos64(n: I64) -> F64 {
+	var r = n % 128
+	if r < 0 {
+		r += 128
+	}
+	COS_PI_64[r]
+}
+
+/// Computes `2^(0.25 * qExp)` for any reasonable integer quarter-step exponent without `math.Pow`.
+@NoGC
+fun FastExp2Quarter(qExp: I64) -> F64 {
+	var e = qExp
+	if e > 200 {
+		e = 200
+	}
+	if e < -400 { return 0.0 }
+	let floorDiv = if e >= 0 { e / 4 } else { -((-e + 3) / 4) }
+	let rem = e - floorDiv * 4
+	let base = EXP2_QUARTER[rem]
+	var scale = 1.0
+	if floorDiv > 0 {
+		var p = floorDiv
+		var factor = 2.0
+		for p > 0 {
+			if p & 1 != 0 {
+				scale *= factor
+			}
+			p = p >> 1
+			if p > 0 {
+				factor *= factor
+			}
+		}
+		base * scale
+	} else if floorDiv < 0 {
+		var p = -floorDiv
+		var factor = 2.0
+		for p > 0 {
+			if p & 1 != 0 {
+				scale *= factor
+			}
+			p = p >> 1
+			if p > 0 {
+				factor *= factor
+			}
+		}
+		base / scale
+	} else {
+		base
+	}
+}
+
+@NoGC
+fun Pow43(absVal: I64) -> F64 {
+	if absVal <= 0 { return 0.0 }
+	if absVal < 128 {
+		POW43_TABLE[absVal]
+	} else {
+		let f = absVal as F64
+		math.Pow(f, 1.3333333333333333)
+	}
+}
+
+@NoGC
+fun RequantizeCore(srIdx: I64, gi: GranuleInfo, isSrc: Slice[I64], scfLong: Slice[I64], scfShort: Slice[I64], xrDst: Slice[F64], reorderTmp: Slice[F64]) {
+	let sfbLong = SfbLongTable(srIdx)
+	let sfbShort = SfbShortTable(srIdx)
+	let scaleShift = if gi.scalefacScale != 0 { 2 } else { 1 }
+	let baseGain = gi.globalGain - 210
+	let isShort = gi.windowSwitching && gi.blockType == 2
+	var i: I64 = 0
+	for i < MAX_SAMPLES_PER_GR {
+		xrDst[i] = 0.0
+		i += 1
+	}
+	if !isShort {
+		var sfb: I64 = 0
+		for sfb < 22 {
+			let start = sfbLong[sfb]
+			let end = sfbLong[sfb + 1]
+			let pre = if gi.preflag && sfb < 22 { PRETAB[sfb] } else { 0 }
+			let qExp = baseGain - 2 * scaleShift * (scfLong[sfb] + pre)
+			let gain = FastExp2Quarter(qExp)
+			var k = start
+			for k < end {
+				let sv = isSrc[k]
+				if sv != 0 {
+					let mag = Pow43(if sv < 0 { -sv } else { sv }) * gain
+					xrDst[k] = if sv < 0 { -mag } else { mag }
+				}
+				k += 1
+			}
+			sfb += 1
+		}
+		return
+	}
+	// Short (or mixed) blocks: requantize then reorder from band-interleaved to subband order.
+	var sfbMixStart: I64 = 0
+	if gi.mixedBlock {
+		sfbMixStart = 3
+		var sfb: I64 = 0
+		for sfb < 8 {
+			let start = sfbLong[sfb]
+			let end = sfbLong[sfb + 1]
+			let pre = if gi.preflag && sfb < 22 { PRETAB[sfb] } else { 0 }
+			let qExp = baseGain - 2 * scaleShift * (scfLong[sfb] + pre)
+			let gain = FastExp2Quarter(qExp)
+			var k = start
+			for k < end {
+				let sv = isSrc[k]
+				if sv != 0 {
+					let mag = Pow43(if sv < 0 { -sv } else { sv }) * gain
+					xrDst[k] = if sv < 0 { -mag } else { mag }
+				}
+				k += 1
+			}
+			sfb += 1
+		}
+	}
+	var srcIdx = if gi.mixedBlock { 36 } else { 0 }
+	var sfb = sfbMixStart
+	for sfb < 13 {
+		let bandStart = sfbShort[sfb]
+		let bandWidth = sfbShort[sfb + 1] - bandStart
+		var w: I64 = 0
+		for w < 3 {
+			let sbGain = if w == 0 {
+				gi.subblockGain0
+			} else if w == 1 {
+				gi.subblockGain1
+			} else {
+				gi.subblockGain2
+			}
+			let qExp = baseGain - 8 * sbGain - 2 * scaleShift * scfShort[sfb * 3 + w]
+			let gain = FastExp2Quarter(qExp)
+			var b: I64 = 0
+			for b < bandWidth {
+				let idx = srcIdx + w * bandWidth + b
+				if idx < MAX_SAMPLES_PER_GR {
+					let sv = isSrc[idx]
+					let outPos = bandStart * 3 + w * bandWidth + b
+					let mag = if sv != 0 { Pow43(if sv < 0 { -sv } else { sv }) * gain } else { 0.0 }
+					let val = if sv < 0 { -mag } else { mag }
+					if outPos < MAX_SAMPLES_PER_GR {
+						reorderTmp[outPos] = val
+					}
+				}
+				b += 1
+			}
+			w += 1
+		}
+		srcIdx += bandWidth * 3
+		sfb += 1
+	}
+	let startCopy = if gi.mixedBlock { 36 } else { 0 }
+	var j = startCopy
+	for j < MAX_SAMPLES_PER_GR {
+		xrDst[j] = reorderTmp[j]
+		j += 1
+	}
+}
+
+/// Applies M/S and Intensity joint-stereo processing in-place on `xrL` / `xrR`.
+@NoGC
+fun StereoProcessCore(modeExt: I64, srIdx: I64, xrL: Slice[F64], xrR: Slice[F64], rzeroR: I64, scfLongR: Slice[I64]) {
+	let msStereo = modeExt & 0x02 != 0
+	let intensityStereo = modeExt & 0x01 != 0
+	if msStereo {
+		let invSqrt2 = 0.7071067811865476
+		var i: I64 = 0
+		for i < MAX_SAMPLES_PER_GR {
+			let l = xrL[i]
+			let r = xrR[i]
+			xrL[i] = (l + r) * invSqrt2
+			xrR[i] = (l - r) * invSqrt2
+			i += 1
+		}
+	}
+	if intensityStereo {
+		let sfbLong = SfbLongTable(srIdx)
+		var sfb: I64 = 0
+		for sfb < 21 {
+			let start = sfbLong[sfb]
+			let end = sfbLong[sfb + 1]
+			if start >= rzeroR {
+				let isPos = scfLongR[sfb]
+				if isPos >= 0 && isPos < 7 {
+					let k = IS_STEREO_RATIO[isPos]
+					let kl = 1.0 - k
+					var i = start
+					for i < end {
+						let m = xrL[i]
+						xrL[i] = m * k
+						xrR[i] = m * kl
+						i += 1
+					}
+				}
+			}
+			sfb += 1
+		}
+	}
+}
+
+/// Applies MPEG-1 Layer III 8-tap alias reduction butterflies across subband boundaries.
+@NoGC
+fun AntialiasCore(gi: GranuleInfo, xr: Slice[F64]) {
+	if gi.windowSwitching && gi.blockType == 2 && !gi.mixedBlock { return }
+	let sbLimit = if gi.windowSwitching && gi.blockType == 2 && gi.mixedBlock { 1 } else { 31 }
+	var sb: I64 = 0
+	for sb < sbLimit {
+		let base = (sb + 1) * SLOTS_PER_GR
+		var i: I64 = 0
+		for i < 8 {
+			let bu = xr[base - 1 - i]
+			let bd = xr[base + i]
+			let cs = ALIAS_CS[i]
+			let ca = ALIAS_CA[i]
+			xr[base - 1 - i] = bu * cs - bd * ca
+			xr[base + i] = bd * cs + bu * ca
+			i += 1
+		}
+		sb += 1
+	}
+}
+
+@NoGC
+fun Imdct36(src: Slice[F64], srcOff: I64, dst: Slice[F64], win: Slice[F64]) {
+	var i: I64 = 0
+	for i < 36 {
+		var sum = 0.0
+		let a = 2 * i + 19
+		var step = a
+		let stride = a * 2
+		var k: I64 = 0
+		for k < 18 {
+			var r = step % 144
+			if r < 0 {
+				r += 144
+			}
+			let c = if r < 72 { COS_PI_72[r] } else { -COS_PI_72[r - 72] }
+			sum += src[srcOff + k] * c
+			step += stride
+			k += 1
+		}
+		dst[i] = sum * win[i]
+		i += 1
+	}
+}
+
+@NoGC
+fun ImdctShort3(src: Slice[F64], srcOff: I64, dst: Slice[F64]) {
+	var i: I64 = 0
+	for i < 36 {
+		dst[i] = 0.0
+		i += 1
+	}
+	var w: I64 = 0
+	for w < 3 {
+		let wOff = 6 + w * 6
+		var n: I64 = 0
+		for n < 12 {
+			var sum = 0.0
+			var k: I64 = 0
+			for k < 6 {
+				sum += src[srcOff + k * 3 + w] * IMDCT_COS12[n * 6 + k]
+				k += 1
+			}
+			dst[wOff + n] = dst[wOff + n] + sum * IMDCT_WIN_SHORT[n]
+			n += 1
+		}
+		w += 1
+	}
+}
+
+/// Hybrid IMDCT + overlap-add + frequency inversion across all 32 subbands.
+@NoGC
+fun HybridImdctCore(gi: GranuleInfo, xr: Slice[F64], overlap: Slice[F64], tmpOut: Slice[F64], hybridOut: Slice[F64]) {
+	var sb: I64 = 0
+	for sb < SUBBAND_COUNT {
+		let off = sb * SLOTS_PER_GR
+		let isShort = gi.windowSwitching && gi.blockType == 2 && (!gi.mixedBlock || sb >= 2)
+		if isShort {
+			ImdctShort3(xr, off, tmpOut)
+		} else {
+			let win = if gi.windowSwitching && gi.blockType == 1 {
+				IMDCT_WIN_START
+			} else if gi.windowSwitching && gi.blockType == 3 {
+				IMDCT_WIN_STOP
+			} else {
+				IMDCT_WIN_NORMAL
+			}
+			Imdct36(xr, off, tmpOut, win)
+		}
+		var t: I64 = 0
+		for t < SLOTS_PER_GR {
+			var val = tmpOut[t] + overlap[off + t]
+			// Frequency inversion for odd samples of odd subbands (ISO/IEC 11172-3 §2.4.3.4.11).
+			if sb & 1 == 1 && t & 1 == 1 {
+				val = -val
+			}
+			hybridOut[off + t] = val
+			overlap[off + t] = tmpOut[t + SLOTS_PER_GR]
+			t += 1
+		}
+		sb += 1
+	}
+}
+
+/// Executes one 32-subband polyphase synthesis step using ring buffer offset `vOff`
+/// (must be a multiple of 64 in `[0, 1024)`), emitting 32 PCM samples into `pcmDst[pcmOff..]`.
+/// Returns the updated `vOff`.
+@NoGC
+fun SynthSubbandCore(sbSamples: Slice[F64], vBuf: Slice[F64], vOff: I64, pcmDst: Slice[F64], pcmOff: I64) -> I64 {
+	let nextOff = vOff - 64 & 1023
+	var m: I64 = 0
+	for m < 64 {
+		var acc = 0.0
+		let row = 16 + m
+		var step = row
+		let stride = row * 2
+		var k: I64 = 0
+		for k < 32 {
+			acc += sbSamples[k] * COS_PI_64[step & 127]
+			step += stride
+			k += 1
+		}
+		vBuf[nextOff + m] = acc
+		m += 1
+	}
+	var j: I64 = 0
+	for j < 32 {
+		var sum = 0.0
+		var b: I64 = 0
+		for b < 8 {
+			let uIdx0 = b * 64 + j
+			let uIdx1 = uIdx0 + 32
+			let v0 = nextOff + b * 128 + j & 1023
+			let v1 = nextOff + b * 128 + 96 + j & 1023
+			sum += vBuf[v0] * SYNTH_WIN[uIdx0]
+			sum += vBuf[v1] * SYNTH_WIN[uIdx1]
+			b += 1
+		}
+		pcmDst[pcmOff + j] = sum
+		j += 1
+	}
+	nextOff
+}
+
+@NoGC
+fun SanitizeSample(x: F64) -> F64 {
+	if !math.IsFinite(x) {
+		0.0
+	} else {
+		math.Clamp(x, -1.0, 1.0)
+	}
+}

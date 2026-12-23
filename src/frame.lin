@@ -1,0 +1,444 @@
+//! MPEG-1 Layer III frame sync, header parsing, Xing/Info/VBRI header parsing, and side info.
+
+const MPEG1_SAMPLES_PER_FRAME: I64 = 1152
+
+fun ReadBeU32Frame(data: Slice[U8], off: I64) -> I64 {
+	let b0 = data[off] as I64
+	let b1 = data[off + 1] as I64
+	let b2 = data[off + 2] as I64
+	let b3 = data[off + 3] as I64
+	b0 << 24 | b1 << 16 | b2 << 8 | b3
+}
+
+/// Parses a 4-byte MPEG-1 Layer III frame header starting at `data[pos]`.
+/// Rejects non-sync bytes, non-MPEG-1 versions, non-Layer-III layers, and reserved bitrate/sample-rate indices.
+fun ParseFrameHeader(data: Slice[U8], pos: I64) -> FrameHeader ! Mp3Error {
+	if pos < 0 || pos + 4 > data.Len() {
+		return .Err(MakeErr(.InvalidFrame, "truncated frame header"))
+	}
+	let b0 = data[pos] as I64
+	let b1 = data[pos + 1] as I64
+	let b2 = data[pos + 2] as I64
+	let b3 = data[pos + 3] as I64
+	if b0 != 0xFF || b1 & 0xE0 != 0xE0 {
+		return .Err(MakeErr(.InvalidFrame, "missing MPEG frame sync"))
+	}
+	let version = b1 >> 3 & 0x03
+	if version != 0x03 {
+		return .Err(MakeErr(.UnsupportedFormat, "only MPEG-1 is supported"))
+	}
+	let layer = b1 >> 1 & 0x03
+	if layer != 0x01 {
+		return .Err(MakeErr(.UnsupportedFormat, "only Layer III is supported"))
+	}
+	let hasCrc = b1 & 0x01 == 0
+	let bitrateIdx = b2 >> 4 & 0x0F
+	if bitrateIdx == 0 || bitrateIdx == 15 {
+		return .Err(MakeErr(.InvalidFrame, "invalid or free-format bitrate index"))
+	}
+	let srIdx = b2 >> 2 & 0x03
+	if srIdx == 3 {
+		return .Err(MakeErr(.InvalidFrame, "reserved sample rate index"))
+	}
+	let padding = b2 >> 1 & 0x01
+	let channelMode = b3 >> 6 & 0x03
+	let modeExt = b3 >> 4 & 0x03
+	let bitrateKbps = MPEG1_L3_BITRATES[bitrateIdx]
+	let sampleRate = MPEG1_SAMPLE_RATES[srIdx]
+	let frameSize = 144000 * bitrateKbps / sampleRate + padding
+	let channels = if channelMode == 3 { 1 } else { 2 }
+	let sideInfoSize = if channels == 1 { 17 } else { 32 }
+	if frameSize < 4 + sideInfoSize + (if hasCrc { 2 } else { 0 }) {
+		return .Err(MakeErr(.InvalidFrame, "computed frame size smaller than header and side info"))
+	}
+	.Ok(FrameHeader{
+		sampleRate: sampleRate
+		sampleRateIdx: srIdx
+		bitrateKbps: bitrateKbps
+		bitrateIdx: bitrateIdx
+		padding: padding
+		frameSize: frameSize
+		channels: channels
+		channelMode: channelMode
+		modeExt: modeExt
+		hasCrc: hasCrc
+		sideInfoSize: sideInfoSize
+	})
+}
+
+/// Scans forward from `start` up to `end` for a valid MPEG-1 Layer III frame header.
+/// When a candidate header fits with room for a subsequent header, prefers candidates whose
+/// successor also validates to avoid false sync matches inside garbage bytes.
+fun FindNextFrame(data: Slice[U8], start: I64, end: I64) -> I64 ! Mp3Error {
+	var pos = if start < 0 { 0 } else { start }
+	let limit = if end > data.Len() { data.Len() } else { end }
+	var firstValid: I64 = -1
+	var lastUnsupported = false
+	for pos + 4 <= limit {
+		if data[pos] == 0xFFu8 && data[pos + 1] as I64 & 0xE0 == 0xE0 {
+			match ParseFrameHeader(data, pos) {
+				.Ok(hdr) => {
+					if pos + hdr.frameSize <= limit {
+						let nextPos = pos + hdr.frameSize
+						if nextPos + 4 <= limit {
+							match ParseFrameHeader(data, nextPos) {
+								.Ok(_) => {
+									return .Ok(pos)
+								}
+								.Err(_) => {
+									if firstValid < 0 {
+										firstValid = pos
+									}
+								}
+							}
+						} else if firstValid < 0 {
+							firstValid = pos
+						}
+					}
+				}
+				.Err(e) => {
+					match e.kind {
+						.UnsupportedFormat => {
+							lastUnsupported = true
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		pos += 1
+	}
+	if firstValid >= 0 { return .Ok(firstValid) }
+	if lastUnsupported {
+		return .Err(MakeErr(.UnsupportedFormat, "no supported MPEG-1 Layer III frame found"))
+	}
+	.Err(MakeErr(.InvalidFrame, "no valid MPEG-1 Layer III frame sync found"))
+}
+
+fun EmptyXingInfo() -> XingInfo {
+	XingInfo{
+		present: false
+		isVbr: false
+		hasFrames: false
+		hasBytes: false
+		frames: 0
+		bytes: 0
+	}
+}
+
+fun MatchAscii4Frame(data: Slice[U8], off: I64, a: U8, b: U8, c: U8, d: U8) -> Bool {
+	off >= 0 && off + 4 <= data.Len() && data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
+}
+
+/// Parses an optional Xing/Info or VBRI VBR header embedded in the first audio frame.
+fun ParseXingHeader(data: Slice[U8], frameStart: I64, hdr: FrameHeader) -> XingInfo {
+	let frameEnd = frameStart + hdr.frameSize
+	let crcLen = if hdr.hasCrc { 2 } else { 0 }
+	let xingOff = frameStart + 4 + crcLen + hdr.sideInfoSize
+	if xingOff + 8 <= frameEnd && xingOff + 8 <= data.Len() {
+		let isXing = MatchAscii4Frame(data, xingOff, 0x58u8, 0x69u8, 0x6Eu8, 0x67u8) // "Xing"
+		let isInfo = MatchAscii4Frame(data, xingOff, 0x49u8, 0x6Eu8, 0x66u8, 0x6Fu8) // "Info"
+		if isXing || isInfo {
+			let flags = ReadBeU32Frame(data, xingOff + 4)
+			var off = xingOff + 8
+			var hasFrames = false
+			var frames: I64 = 0
+			var hasBytes = false
+			var bytes: I64 = 0
+			if flags & 0x01 != 0 && off + 4 <= frameEnd && off + 4 <= data.Len() {
+				hasFrames = true
+				frames = ReadBeU32Frame(data, off)
+				off += 4
+			}
+			if flags & 0x02 != 0 && off + 4 <= frameEnd && off + 4 <= data.Len() {
+				hasBytes = true
+				bytes = ReadBeU32Frame(data, off)
+			}
+			return XingInfo{
+				present: true
+				isVbr: isXing
+				hasFrames: hasFrames
+				hasBytes: hasBytes
+				frames: frames
+				bytes: bytes
+			}
+		}
+	}
+	// VBRI header sits at a fixed offset of 4 + 32 bytes from frame start.
+	let vbriOff = frameStart + 36
+	if vbriOff + 18 <= frameEnd && vbriOff + 18 <= data.Len() && MatchAscii4Frame(data, vbriOff, 0x56u8, 0x42u8, 0x52u8, 0x49u8) {
+		let bytes = ReadBeU32Frame(data, vbriOff + 10)
+		let frames = ReadBeU32Frame(data, vbriOff + 14)
+		return XingInfo{
+			present: true
+			isVbr: true
+			hasFrames: true
+			hasBytes: true
+			frames: frames
+			bytes: bytes
+		}
+	}
+	EmptyXingInfo()
+}
+
+struct GranuleReadRes {
+	info: GranuleInfo
+	pos: I64
+}
+
+fun ReadGranuleInfo(buf: Slice[U8], startPos: I64, endPos: I64) -> GranuleReadRes {
+	var p = startPos
+	let r0 = ReadBitsVal(buf, p, endPos, 12)
+	let part23Length = r0.value
+	p = r0.pos
+	let r1 = ReadBitsVal(buf, p, endPos, 9)
+	let bigValues = r1.value
+	p = r1.pos
+	let r2 = ReadBitsVal(buf, p, endPos, 8)
+	let globalGain = r2.value
+	p = r2.pos
+	let r3 = ReadBitsVal(buf, p, endPos, 4)
+	let scalefacCompress = r3.value
+	p = r3.pos
+	let r4 = ReadBitVal(buf, p, endPos)
+	let windowSwitching = r4.value != 0
+	p = r4.pos
+	var blockType: I64 = 0
+	var mixedBlock = false
+	var tableSelect0: I64 = 0
+	var tableSelect1: I64 = 0
+	var tableSelect2: I64 = 0
+	var subblockGain0: I64 = 0
+	var subblockGain1: I64 = 0
+	var subblockGain2: I64 = 0
+	var region0Count: I64 = 0
+	var region1Count: I64 = 0
+	if windowSwitching {
+		let rb = ReadBitsVal(buf, p, endPos, 2)
+		blockType = rb.value
+		p = rb.pos
+		let rm = ReadBitVal(buf, p, endPos)
+		mixedBlock = rm.value != 0
+		p = rm.pos
+		let rt0 = ReadBitsVal(buf, p, endPos, 5)
+		tableSelect0 = rt0.value
+		p = rt0.pos
+		let rt1 = ReadBitsVal(buf, p, endPos, 5)
+		tableSelect1 = rt1.value
+		p = rt1.pos
+		let rs0 = ReadBitsVal(buf, p, endPos, 3)
+		subblockGain0 = rs0.value
+		p = rs0.pos
+		let rs1 = ReadBitsVal(buf, p, endPos, 3)
+		subblockGain1 = rs1.value
+		p = rs1.pos
+		let rs2 = ReadBitsVal(buf, p, endPos, 3)
+		subblockGain2 = rs2.value
+		p = rs2.pos
+		if blockType == 2 && !mixedBlock {
+			region0Count = 8
+		} else {
+			region0Count = 7
+		}
+		region1Count = 20 - region0Count
+	} else {
+		let rt0 = ReadBitsVal(buf, p, endPos, 5)
+		tableSelect0 = rt0.value
+		p = rt0.pos
+		let rt1 = ReadBitsVal(buf, p, endPos, 5)
+		tableSelect1 = rt1.value
+		p = rt1.pos
+		let rt2 = ReadBitsVal(buf, p, endPos, 5)
+		tableSelect2 = rt2.value
+		p = rt2.pos
+		let rr0 = ReadBitsVal(buf, p, endPos, 4)
+		region0Count = rr0.value
+		p = rr0.pos
+		let rr1 = ReadBitsVal(buf, p, endPos, 3)
+		region1Count = rr1.value
+		p = rr1.pos
+	}
+	let rp = ReadBitVal(buf, p, endPos)
+	let preflag = rp.value != 0
+	p = rp.pos
+	let rsc = ReadBitVal(buf, p, endPos)
+	let scalefacScale = rsc.value
+	p = rsc.pos
+	let rc1 = ReadBitVal(buf, p, endPos)
+	let count1TableSelect = rc1.value
+	p = rc1.pos
+	let clampedBig = if bigValues > 288 { 288 } else { bigValues }
+	GranuleReadRes{
+		info: GranuleInfo{
+			part23Length: part23Length
+			bigValues: clampedBig
+			globalGain: globalGain
+			scalefacCompress: scalefacCompress
+			windowSwitching: windowSwitching
+			blockType: blockType
+			mixedBlock: mixedBlock
+			tableSelect0: tableSelect0
+			tableSelect1: tableSelect1
+			tableSelect2: tableSelect2
+			subblockGain0: subblockGain0
+			subblockGain1: subblockGain1
+			subblockGain2: subblockGain2
+			region0Count: region0Count
+			region1Count: region1Count
+			preflag: preflag
+			scalefacScale: scalefacScale
+			count1TableSelect: count1TableSelect
+		}
+		pos: p
+	}
+}
+
+/// Parses MPEG-1 Layer III side information (17 bytes mono / 32 bytes stereo).
+fun ParseSideInfo(data: Slice[U8], sideStart: I64, channels: I64) -> SideInfo {
+	let sideLen = if channels == 1 { 17 } else { 32 }
+	let sideBuf = data[sideStart..sideStart + sideLen]
+	let endPos = sideLen * 8
+	let rMain = ReadBitsVal(sideBuf, 0, endPos, 9)
+	let mainDataBegin = rMain.value
+	var p = rMain.pos + (if channels == 1 { 5 } else { 3 })
+	let rScfsi0 = ReadBitsVal(sideBuf, p, endPos, 4)
+	let scfsi0 = rScfsi0.value
+	p = rScfsi0.pos
+	var scfsi1: I64 = 0
+	if channels == 2 {
+		let rScfsi1 = ReadBitsVal(sideBuf, p, endPos, 4)
+		scfsi1 = rScfsi1.value
+		p = rScfsi1.pos
+	}
+	let g00 = ReadGranuleInfo(sideBuf, p, endPos)
+	p = g00.pos
+	let gr0Ch1 = if channels == 2 {
+		let g01 = ReadGranuleInfo(sideBuf, p, endPos)
+		p = g01.pos
+		g01.info
+	} else {
+		EmptyGranuleInfo()
+	}
+	let g10 = ReadGranuleInfo(sideBuf, p, endPos)
+	p = g10.pos
+	let gr1Ch1 = if channels == 2 {
+		let g11 = ReadGranuleInfo(sideBuf, p, endPos)
+		p = g11.pos
+		g11.info
+	} else {
+		EmptyGranuleInfo()
+	}
+	SideInfo{
+		mainDataBegin: mainDataBegin
+		scfsi0: scfsi0
+		scfsi1: scfsi1
+		gr0Ch0: g00.info
+		gr0Ch1: gr0Ch1
+		gr1Ch0: g10.info
+		gr1Ch1: gr1Ch1
+	}
+}
+
+/// Checks whether `declaredFrames * 1152 * channels` exceeds `maxDecodedSamples` without I64 overflow.
+fun CheckSampleBudget(declaredFrames: I64, channels: I64, maxDecodedSamples: I64) -> Bool {
+	if declaredFrames < 0 || channels <= 0 || maxDecodedSamples < 0 { return false }
+	let samplesPerFrame = MPEG1_SAMPLES_PER_FRAME * channels
+	if declaredFrames > maxDecodedSamples / samplesPerFrame { return false }
+	true
+}
+
+/// Computes audio byte boundary excluding an optional trailing 128-byte ID3v1 tag.
+fun AudioEndOffset(data: Slice[U8]) -> I64 {
+	if HasId3v1Footer(data) {
+		data.Len() - 128
+	} else {
+		data.Len()
+	}
+}
+
+/// Inspects an MPEG-1 Layer III stream (skipping ID3v2/ID3v1) and returns stream metadata.
+pub fun InspectMp3(data: Slice[U8]) -> Mp3Info ! Mp3Error {
+	let limits = Mp3Limits.Default()
+	if data.Len() > limits.maxBytes {
+		return .Err(MakeErr(.LimitExceeded, "input exceeds maxBytes"))
+	}
+	let audioStart = match Id3v2TotalSize(data, limits) {
+		.Ok(off) => off
+		.Err(e) => {
+			return .Err(e)
+		}
+	}
+	let audioEnd = AudioEndOffset(data)
+	let firstPos = match FindNextFrame(data, audioStart, audioEnd) {
+		.Ok(p) => p
+		.Err(e) => {
+			return .Err(e)
+		}
+	}
+	let firstHdr = match ParseFrameHeader(data, firstPos) {
+		.Ok(h) => h
+		.Err(e) => {
+			return .Err(e)
+		}
+	}
+	let xing = ParseXingHeader(data, firstPos, firstHdr)
+	if xing.present && xing.hasFrames && xing.frames > 0 {
+		let avgBitrate = if xing.hasBytes && xing.bytes > 0 {
+			// bitrate (kbps) = bytes * 8 * sampleRate / (frames * 1152 * 1000)
+			let denom = xing.frames * MPEG1_SAMPLES_PER_FRAME * 1000
+			if denom > 0 {
+				xing.bytes * 8 * firstHdr.sampleRate / denom
+			} else {
+				firstHdr.bitrateKbps
+			}
+		} else {
+			firstHdr.bitrateKbps
+		}
+		let finalBitrate = if avgBitrate > 0 { avgBitrate } else { firstHdr.bitrateKbps }
+		return .Ok(Mp3Info{
+			sampleRate: firstHdr.sampleRate
+			channels: firstHdr.channels
+			bitrateKbps: finalBitrate
+			frameCount: xing.frames
+			isVbr: xing.isVbr
+		})
+	}
+	var pos = firstPos
+	var frameCount: I64 = 0
+	var bitrateSum: I64 = 0
+	var firstBitrate = firstHdr.bitrateKbps
+	var isVbr = false
+	for pos + 4 <= audioEnd {
+		match ParseFrameHeader(data, pos) {
+			.Ok(hdr) => {
+				if pos + hdr.frameSize > audioEnd { break }
+				if hdr.bitrateKbps != firstBitrate {
+					isVbr = true
+				}
+				bitrateSum += hdr.bitrateKbps
+				frameCount += 1
+				pos += hdr.frameSize
+			}
+			.Err(_) => {
+				match FindNextFrame(data, pos + 1, audioEnd) {
+					.Ok(nextPos) => {
+						pos = nextPos
+					}
+					.Err(_) => {
+						break
+					}
+				}
+			}
+		}
+	}
+	if frameCount == 0 {
+		return .Err(MakeErr(.InvalidFrame, "no complete MPEG-1 Layer III frame found"))
+	}
+	.Ok(Mp3Info{
+		sampleRate: firstHdr.sampleRate
+		channels: firstHdr.channels
+		bitrateKbps: bitrateSum / frameCount
+		frameCount: frameCount
+		isVbr: isVbr
+	})
+}
