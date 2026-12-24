@@ -1,0 +1,179 @@
+//! Example: Build an in-memory ID3v2.4-tagged MPEG-1 Layer III BGM stream,
+//! parse its tags, inspect stream metadata, and decode it to PCM audio.
+//!
+//! Run from the package root:
+//!   lin run examples/decode_bgm.lin
+
+import core.math
+import mp3
+
+fun PushAscii(out: List[U8], s: String) {
+	let b = s.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		out.Push(b[i])
+		i += 1
+	}
+}
+
+fun PushSyncsafe(out: List[U8], v: I64) {
+	out.Push((v >> 21 & 0x7F) as U8)
+	out.Push((v >> 14 & 0x7F) as U8)
+	out.Push((v >> 7 & 0x7F) as U8)
+	out.Push((v & 0x7F) as U8)
+}
+
+fun AppendBytes(dst: List[U8], src: List[U8]) {
+	var i: I64 = 0
+	for i < src.Len() {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
+fun PushBits(bits: List[I64], val: I64, count: I64) {
+	var i = count - 1
+	for i >= 0 {
+		bits.Push(val >> i & 1)
+		i -= 1
+	}
+}
+
+fun PackBits(bits: List[I64], byteCount: I64) -> List[U8] {
+	let out: List[U8] = []
+	var bi: I64 = 0
+	for bi < byteCount {
+		var byteVal: I64 = 0
+		var k: I64 = 0
+		for k < 8 {
+			let idx = bi * 8 + k
+			let bit = if idx < bits.Len() { bits[idx] } else { 0 }
+			byteVal = byteVal << 1 | bit & 1
+			k += 1
+		}
+		out.Push(byteVal as U8)
+		bi += 1
+	}
+	out
+}
+
+fun MakeId3v24TextFrame(id: String, text: String) -> List[U8] {
+	let payload: List[U8] = []
+	payload.Push(3u8) // UTF-8
+	PushAscii(payload, text)
+	let out: List[U8] = []
+	PushAscii(out, id)
+	PushSyncsafe(out, payload.Len())
+	out.Push(0u8)
+	out.Push(0u8)
+	AppendBytes(out, payload)
+	out
+}
+
+fun MakeSyntheticMpeg1L3Frame(pattern: U8) -> List[U8] {
+	// MPEG-1 Layer III, 128 kbps (idx 9), 44100 Hz (idx 0), mono (mode 3).
+	let frameSize: I64 = 144000 * 128 / 44100
+	let sideLen: I64 = 17
+	let mainLen = frameSize - 4 - sideLen
+	let frame: List[U8] = []
+	frame.Push(0xFFu8)
+	frame.Push(0xFBu8)
+	frame.Push((9 << 4 | 0 << 2) as U8)
+	frame.Push((3 << 6) as U8)
+
+	let bits: List[I64] = []
+	PushBits(bits, 0, 9) // main_data_begin
+	PushBits(bits, 0, 5) // private_bits
+	PushBits(bits, 0, 4) // scfsi
+	let p23Bits = mainLen * 8 / 2
+	var gr: I64 = 0
+	for gr < 2 {
+		PushBits(bits, p23Bits, 12) // part2_3_length
+		PushBits(bits, 8, 9) // big_values
+		PushBits(bits, 180, 8) // global_gain
+		PushBits(bits, 0, 4) // scalefac_compress
+		PushBits(bits, 0, 1) // window_switching_flag
+		PushBits(bits, 1, 5) // table_select0
+		PushBits(bits, 2, 5) // table_select1
+		PushBits(bits, 5, 5) // table_select2
+		PushBits(bits, 4, 4) // region0_count
+		PushBits(bits, 3, 3) // region1_count
+		PushBits(bits, 0, 1) // preflag
+		PushBits(bits, 0, 1) // scalefac_scale
+		PushBits(bits, 1, 1) // count1table_select
+		gr += 1
+	}
+	AppendBytes(frame, PackBits(bits, sideLen))
+	var m: I64 = 0
+	for m < mainLen {
+		frame.Push((pattern as I64 + m * 17 & 0xFF) as U8)
+		m += 1
+	}
+	frame
+}
+
+fun BuildDemoBgm() -> List[U8] {
+	let id3Frames: List[U8] = []
+	AppendBytes(id3Frames, MakeId3v24TextFrame("TIT2", "Pocket Theme"))
+	AppendBytes(id3Frames, MakeId3v24TextFrame("TPE1", "LinAudio"))
+	AppendBytes(id3Frames, MakeId3v24TextFrame("TALB", "Arcade Demo"))
+
+	let stream: List[U8] = []
+	PushAscii(stream, "ID3")
+	stream.Push(4u8)
+	stream.Push(0u8)
+	stream.Push(0u8)
+	PushSyncsafe(stream, id3Frames.Len())
+	AppendBytes(stream, id3Frames)
+
+	var fi: I64 = 0
+	for fi < 2 {
+		AppendBytes(stream, MakeSyntheticMpeg1L3Frame((0x35 + fi * 7 & 0xFF) as U8))
+		fi += 1
+	}
+	stream
+}
+
+pub fun Main() -> I64 {
+	let raw = BuildDemoBgm()
+	let slice = raw.AsSlice()
+
+	let tag = match mp3.ParseId3(slice, mp3.Mp3Limits.Default()) {
+		.Ok(t) => t
+		.Err(e) => {
+			Println("ParseId3 failed: " + e.Message())
+			return 1
+		}
+	}
+
+	let info = match mp3.InspectMp3(slice) {
+		.Ok(inf) => inf
+		.Err(e) => {
+			Println("InspectMp3 failed: " + e.Message())
+			return 1
+		}
+	}
+
+	let pcm = match mp3.DecodeMp3(slice) {
+		.Ok(buf) => buf
+		.Err(e) => {
+			Println("DecodeMp3 failed: " + e.Message())
+			return 1
+		}
+	}
+
+	var peak = 0.0
+	var i: I64 = 0
+	for i < pcm.samples.Len() {
+		let a = math.Abs(pcm.samples[i] as F64)
+		if a > peak {
+			peak = a
+		}
+		i += 1
+	}
+
+	Println("ID3: title=\"${tag.title}\" artist=\"${tag.artist}\" album=\"${tag.album}\"")
+	Println("MP3: ${info.sampleRate}Hz ch=${info.channels} ${info.bitrateKbps}kbps frames=${info.frameCount} vbr=${info.isVbr}")
+	Println("PCM: samples=${pcm.samples.Len()} frames=${pcm.FrameCount()} peak=${peak}")
+	0
+}
