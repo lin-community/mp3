@@ -334,39 +334,7 @@ fun HybridImdctCore(gi: GranuleInfo, xr: Slice[F64], overlap: Slice[F64], tmpOut
 /// Returns the updated `vOff`.
 @NoGC
 fun SynthSubbandCore(sbSamples: Slice[F64], vBuf: Slice[F64], vOff: I64, pcmDst: Slice[F64], pcmOff: I64) -> I64 {
-	let nextOff = vOff - 64 & 1023
-	var m: I64 = 0
-	for m < 64 {
-		var acc = 0.0
-		let row = 16 + m
-		var step = row
-		let stride = row * 2
-		var k: I64 = 0
-		for k < 32 {
-			acc += sbSamples[k] * COS_PI_64[step & 127]
-			step += stride
-			k += 1
-		}
-		vBuf[nextOff + m] = acc
-		m += 1
-	}
-	var j: I64 = 0
-	for j < 32 {
-		var sum = 0.0
-		var b: I64 = 0
-		for b < 8 {
-			let uIdx0 = b * 64 + j
-			let uIdx1 = uIdx0 + 32
-			let v0 = nextOff + b * 128 + j & 1023
-			let v1 = nextOff + b * 128 + 96 + j & 1023
-			sum += vBuf[v0] * SYNTH_WIN[uIdx0]
-			sum += vBuf[v1] * SYNTH_WIN[uIdx1]
-			b += 1
-		}
-		pcmDst[pcmOff + j] = sum
-		j += 1
-	}
-	nextOff
+	SynthSubbandSimd(sbSamples, vBuf, vOff, pcmDst, pcmOff)
 }
 
 @NoGC

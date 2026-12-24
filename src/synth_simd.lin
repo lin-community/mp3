@@ -1,0 +1,175 @@
+//! `@NoGC` SIMD-accelerated 32-band polyphase synthesis filterbank (`core.simd.F64x2.Fma`).
+//! Preserves full IEEE-754 `F64` precision with runtime CPU dispatch and scalar fallback.
+
+import core.cpu
+import core.simd
+
+/// Returns true when the current target supports 128-bit `F64x2` SIMD kernels.
+@NoGC
+@Inline
+fun UseSimdF64x2() -> Bool {
+	BuildTarget.ARCH == .AArch64 && cpu.Has(.Asimd) || BuildTarget.ARCH == .X86_64 && cpu.Has(.Sse42) || BuildTarget.ARCH == .Wasm32
+}
+
+/// Scalar reference implementation of one 32-subband polyphase synthesis step.
+@NoGC
+fun SynthSubbandScalar(sbSamples: Slice[F64], vBuf: Slice[F64], vOff: I64, pcmDst: Slice[F64], pcmOff: I64) -> I64 {
+	let nextOff = vOff - 64 & 1023
+	var m: I64 = 0
+	for m < 64 {
+		var acc = 0.0
+		let row = 16 + m
+		var step = row
+		let stride = row * 2
+		var k: I64 = 0
+		for k < 32 {
+			acc += sbSamples[k] * COS_PI_64[step & 127]
+			step += stride
+			k += 1
+		}
+		vBuf[nextOff + m] = acc
+		m += 1
+	}
+	var j: I64 = 0
+	for j < 32 {
+		var sum = 0.0
+		var b: I64 = 0
+		for b < 8 {
+			let uIdx0 = b * 64 + j
+			let uIdx1 = uIdx0 + 32
+			let v0 = nextOff + b * 128 + j & 1023
+			let v1 = nextOff + b * 128 + 96 + j & 1023
+			sum += vBuf[v0] * SYNTH_WIN[uIdx0]
+			sum += vBuf[v1] * SYNTH_WIN[uIdx1]
+			b += 1
+		}
+		pcmDst[pcmOff + j] = sum
+		j += 1
+	}
+	nextOff
+}
+
+/// Computes the `F64` dot product of `a[0..n]` and `b[0..n]` using `core.simd.F64x2.Fma`
+/// with 4-way unrolling and a scalar tail fallback.
+@NoGC
+@Inline
+// SAFETY: caller guarantees `a` and `b` are valid, pinned, readable buffers of at least `n` `F64` elements.
+unsafe fun DotF64PtrSimd2(a: *F64, b: *F64, n: I64) -> F64 {
+	var acc0 = simd.F64x2.Zero()
+	var acc1 = simd.F64x2.Zero()
+	var acc2 = simd.F64x2.Zero()
+	var acc3 = simd.F64x2.Zero()
+	var i: I64 = 0
+	// SAFETY: caller guarantees `a[0..n]` and `b[0..n]` are valid pinned memory.
+	unsafe {
+		for i + 8 <= n {
+			acc0 = simd.F64x2.Load(a + i).Fma(simd.F64x2.Load(b + i), acc0)
+			acc1 = simd.F64x2.Load(a + i + 2).Fma(simd.F64x2.Load(b + i + 2), acc1)
+			acc2 = simd.F64x2.Load(a + i + 4).Fma(simd.F64x2.Load(b + i + 4), acc2)
+			acc3 = simd.F64x2.Load(a + i + 6).Fma(simd.F64x2.Load(b + i + 6), acc3)
+			i += 8
+		}
+		for i + 2 <= n {
+			acc0 = simd.F64x2.Load(a + i).Fma(simd.F64x2.Load(b + i), acc0)
+			i += 2
+		}
+		var sum = acc0.Add(acc1).Add(acc2.Add(acc3)).Sum()
+		for i < n {
+			sum += *(a + i) * *(b + i)
+			i += 1
+		}
+		sum
+	}
+}
+
+/// Computes the `F64` dot product of `a[0..n]` and `b[0..n]`, dispatching to `F64x2.Fma` when available.
+@NoGC
+fun DotF64Simd2(a: Slice[F64], b: Slice[F64], n: I64) -> F64 {
+	if n <= 0 || n > a.Len() || n > b.Len() || !UseSimdF64x2() {
+		var sum = 0.0
+		var i: I64 = 0
+		for i < n {
+			sum += a[i] * b[i]
+			i += 1
+		}
+		return sum
+	}
+	fixed (a, b) {
+		// SAFETY: checked `0 < n <= a.Len()` and `n <= b.Len()`; `fixed` pins both slices for the pointer kernel.
+		unsafe {
+			DotF64PtrSimd2(a.AsPtr(), b.AsPtr(), n)
+		}
+	}
+}
+
+@NoGC
+// SAFETY: caller guarantees `sbPtr` has >= 32 `F64`, `cosPtr` has >= 2048 `F64`,
+// `winPtr` has >= 512 `F64`, `vPtr` has >= 1024 `F64`, `pcmPtr + pcmOff` has >= 32 `F64`,
+// and `nextOff` is a multiple of 64 in `[0, 1024)`.
+unsafe fun SynthSubbandPtrSimd2(sbPtr: *F64, cosPtr: *F64, winPtr: *F64, vPtr: *F64, nextOff: I64, pcmPtr: *F64, pcmOff: I64) {
+	// SAFETY: bounds and alignment preconditions are checked by `SynthSubbandSimd` before calling.
+	unsafe {
+		var m: I64 = 0
+		for m < 64 {
+			*(vPtr + nextOff + m) = DotF64PtrSimd2(sbPtr, cosPtr + m * 32, 32)
+			m += 1
+		}
+		var j: I64 = 0
+		for j + 2 <= 32 {
+			var acc = simd.F64x2.Zero()
+			var b: I64 = 0
+			for b < 8 {
+				let uIdx0 = b * 64 + j
+				let uIdx1 = uIdx0 + 32
+				let v0 = nextOff + b * 128 & 1023
+				let v1 = nextOff + b * 128 + 96 & 1023
+				let x0 = simd.F64x2.Load(vPtr + v0 + j)
+				let w0 = simd.F64x2.Load(winPtr + uIdx0)
+				acc = x0.Fma(w0, acc)
+				let x1 = simd.F64x2.Load(vPtr + v1 + j)
+				let w1 = simd.F64x2.Load(winPtr + uIdx1)
+				acc = x1.Fma(w1, acc)
+				b += 1
+			}
+			acc.Store(pcmPtr + pcmOff + j)
+			j += 2
+		}
+		// Scalar tail fallback (unreachable when output width is 32, kept for explicit safety).
+		for j < 32 {
+			var sum = 0.0
+			var b: I64 = 0
+			for b < 8 {
+				let uIdx0 = b * 64 + j
+				let uIdx1 = uIdx0 + 32
+				let v0 = nextOff + b * 128 + j & 1023
+				let v1 = nextOff + b * 128 + 96 + j & 1023
+				sum += *(vPtr + v0) * *(winPtr + uIdx0)
+				sum += *(vPtr + v1) * *(winPtr + uIdx1)
+				b += 1
+			}
+			*(pcmPtr + pcmOff + j) = sum
+			j += 1
+		}
+	}
+}
+
+/// Bounds-checked SIMD entry point for one 32-subband polyphase synthesis step.
+/// Falls back to `SynthSubbandScalar` on unsupported targets or unexpected buffer dimensions.
+@NoGC
+fun SynthSubbandSimd(sbSamples: Slice[F64], vBuf: Slice[F64], vOff: I64, pcmDst: Slice[F64], pcmOff: I64) -> I64 {
+	let nextOff = vOff - 64 & 1023
+	if !UseSimdF64x2() || nextOff & 63 != 0 || sbSamples.Len() < 32 || vBuf.Len() < 1024 || pcmOff < 0 || pcmOff + 32 > pcmDst.Len() || SYNTH_COS_MATRIX.Len() < 2048 || SYNTH_WIN.Len() < 512 {
+		return SynthSubbandScalar(sbSamples, vBuf, vOff, pcmDst, pcmOff)
+	}
+	let cosMat = SYNTH_COS_MATRIX
+	let win = SYNTH_WIN
+	fixed (sbSamples, cosMat, win, vBuf, pcmDst) {
+		// SAFETY: verified `sbSamples.Len() >= 32`, `cosMat.Len() >= 2048`, `win.Len() >= 512`,
+		// `vBuf.Len() >= 1024`, `0 <= pcmOff`, `pcmOff + 32 <= pcmDst.Len()`, and `nextOff` is
+		// a multiple of 64 in `[0, 1024)`. All slices are pinned by `fixed`.
+		unsafe {
+			SynthSubbandPtrSimd2(sbSamples.AsPtr(), cosMat.AsPtr(), win.AsPtr(), vBuf.AsPtr(), nextOff, pcmDst.AsPtr(), pcmOff)
+		}
+	}
+	nextOff
+}

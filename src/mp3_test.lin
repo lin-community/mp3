@@ -753,3 +753,58 @@ fun TestMultiFrameResyncStress(t: ^testing.Test) {
 		.Err(e) => t.Fail("stress resync decode failed: " + e.ToString())
 	}
 }
+
+@Test
+fun TestSynthSubbandSimdDifferential(t: ^testing.Test) {
+	let sb = MakeZeroF64(32)
+	let vSimd = MakeZeroF64(1024)
+	let vScalar = MakeZeroF64(1024)
+	let pcmSimd = MakeZeroF64(576)
+	let pcmScalar = MakeZeroF64(576)
+	var vOffSimd: I64 = 0
+	var vOffScalar: I64 = 0
+	var maxDiff: F64 = 0.0
+	var step: I64 = 0
+	for step < 20 {
+		var k: I64 = 0
+		for k < 32 {
+			sb[k] = math.Sin((step * 7 + k * 3) as F64 * 0.17) * 0.5
+			k += 1
+		}
+		let pcmOff = step % 18 * 32
+		vOffSimd = SynthSubbandSimd(sb.AsSlice(), vSimd.AsSlice(), vOffSimd, pcmSimd.AsSlice(), pcmOff)
+		vOffScalar = SynthSubbandScalar(sb.AsSlice(), vScalar.AsSlice(), vOffScalar, pcmScalar.AsSlice(), pcmOff)
+		t.Equal(vOffSimd, vOffScalar)
+		var j: I64 = 0
+		for j < 32 {
+			let d = math.Abs(pcmSimd[pcmOff + j] - pcmScalar[pcmOff + j])
+			if d > maxDiff {
+				maxDiff = d
+			}
+			j += 1
+		}
+		step += 1
+	}
+	t.Assert(maxDiff < 1e-12, "SIMD vs scalar maxDiff=" + maxDiff.ToString())
+
+	// Verify DotF64Simd2 handles all lengths including SIMD + scalar tails.
+	let dims: List[I64] = [0, 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 32]
+	let a = MakeZeroF64(32)
+	let b = MakeZeroF64(32)
+	var idx: I64 = 0
+	for idx < 32 {
+		a[idx] = (idx as F64 - 11.5) * 0.25
+		b[idx] = math.Cos(idx as F64 * 0.31)
+		idx += 1
+	}
+	for n in dims {
+		var want = 0.0
+		var i: I64 = 0
+		for i < n {
+			want += a[i] * b[i]
+			i += 1
+		}
+		let got = DotF64Simd2(a.AsSlice(), b.AsSlice(), n)
+		t.Assert(math.Abs(got - want) < 1e-12, "DotF64Simd2 mismatch at n=" + n.ToString())
+	}
+}
