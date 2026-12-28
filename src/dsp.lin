@@ -278,29 +278,74 @@ fun AntialiasCore(gi: GranuleInfo, xr: Slice[F64]) {
 
 @NoGC
 fun Imdct36(src: Slice[F64], srcOff: I64, dst: Slice[F64], win: Slice[F64]) {
-	var i: I64 = 0
-	for i < 36 {
-		var sum = 0.0
-		let a = 2 * i + 19
-		var step = a
-		let stride = a * 2
-		var k: I64 = 0
-		for k < 18 {
-			var r = step % 144
-			if r < 0 {
-				r += 144
+	// Exploit exact IMDCT36 symmetries (verified against ISO/IEC 11172-3):
+	//   t[17 - i] = -t[i]      for i in 0..9
+	//   t[35 - i] =  t[18 + i] for i in 0..9
+	// This halves the 36x18 dot products to 18x18 and eliminates `% 144` in the inner loop.
+	let cos72 = COS_PI_72
+	fixed (src, dst, win, cos72) {
+		// SAFETY: caller guarantees `src` has >= srcOff + 18, `dst` and `win` have >= 36,
+		// and `COS_PI_72` has 72 entries; `step` is maintained strictly in `[0, 144)`.
+		unsafe {
+			let sp = src.AsPtr() + srcOff
+			let dp = dst.AsPtr()
+			let wp = win.AsPtr()
+			let cp = cos72.AsPtr()
+			var i: I64 = 0
+			for i < 9 {
+				let a = 2 * i + 19
+				let stride = a * 2
+				var step = a
+				var sum = 0.0
+				var k: I64 = 0
+				for k < 18 {
+					let c = if step < 72 {
+						*(cp + step)
+					} else {
+						-(*(cp + step - 72))
+					}
+					sum += *(sp + k) * c
+					step += stride
+					if step >= 144 {
+						step -= 144
+					}
+					k += 1
+				}
+				*(dp + i) = sum * *(wp + i)
+				let j = 17 - i
+				*(dp + j) = -sum * *(wp + j)
+				i += 1
 			}
-			let c = if r < 72 {
-				COS_PI_72[r]
-			} else {
-				-COS_PI_72[r - 72]
+			i = 0
+			for i < 9 {
+				let idx = 18 + i
+				let a = 2 * idx + 19
+				var stride = a * 2
+				if stride >= 144 {
+					stride -= 144
+				}
+				var step = a
+				var sum = 0.0
+				var k: I64 = 0
+				for k < 18 {
+					let c = if step < 72 {
+						*(cp + step)
+					} else {
+						-(*(cp + step - 72))
+					}
+					sum += *(sp + k) * c
+					step += stride
+					if step >= 144 {
+						step -= 144
+					}
+					k += 1
+				}
+				*(dp + idx) = sum * *(wp + idx)
+				let j = 35 - i
+				*(dp + j) = sum * *(wp + j)
+				i += 1
 			}
-			sum += src[srcOff + k] * c
-			step += stride
-			k += 1
 		}
-		dst[i] = sum * win[i]
-		i += 1
 	}
 }
 
