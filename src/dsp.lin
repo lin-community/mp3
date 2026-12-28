@@ -37,7 +37,9 @@ fun FastExp2Quarter(qExp: I64) -> F64 {
 	if e > 200 {
 		e = 200
 	}
-	if e < -400 { return 0.0 }
+	if e < -400 {
+		return 0.0
+	}
 	let floorDiv = if e >= 0 { e / 4 } else { -((-e + 3) / 4) }
 	let rem = e - floorDiv * 4
 	let base = EXP2_QUARTER[rem]
@@ -46,7 +48,7 @@ fun FastExp2Quarter(qExp: I64) -> F64 {
 		var p = floorDiv
 		var factor = 2.0
 		for p > 0 {
-			if p & 1 != 0 {
+			if (p & 1) != 0 {
 				scale *= factor
 			}
 			p = p >> 1
@@ -59,7 +61,7 @@ fun FastExp2Quarter(qExp: I64) -> F64 {
 		var p = -floorDiv
 		var factor = 2.0
 		for p > 0 {
-			if p & 1 != 0 {
+			if (p & 1) != 0 {
 				scale *= factor
 			}
 			p = p >> 1
@@ -75,7 +77,9 @@ fun FastExp2Quarter(qExp: I64) -> F64 {
 
 @NoGC
 fun Pow43(absVal: I64) -> F64 {
-	if absVal <= 0 { return 0.0 }
+	if absVal <= 0 {
+		return 0.0
+	}
 	if absVal < 128 {
 		POW43_TABLE[absVal]
 	} else {
@@ -85,7 +89,15 @@ fun Pow43(absVal: I64) -> F64 {
 }
 
 @NoGC
-fun RequantizeCore(srIdx: I64, gi: GranuleInfo, isSrc: Slice[I64], scfLong: Slice[I64], scfShort: Slice[I64], xrDst: Slice[F64], reorderTmp: Slice[F64]) {
+fun RequantizeCore(
+	srIdx: I64,
+	gi: GranuleInfo,
+	isSrc: Slice[I64],
+	scfLong: Slice[I64],
+	scfShort: Slice[I64],
+	xrDst: Slice[F64],
+	reorderTmp: Slice[F64],
+) {
 	let sfbLong = SfbLongTable(srIdx)
 	let sfbShort = SfbShortTable(srIdx)
 	let scaleShift = if gi.scalefacScale != 0 { 2 } else { 1 }
@@ -101,7 +113,11 @@ fun RequantizeCore(srIdx: I64, gi: GranuleInfo, isSrc: Slice[I64], scfLong: Slic
 		for sfb < 22 {
 			let start = sfbLong[sfb]
 			let end = sfbLong[sfb + 1]
-			let pre = if gi.preflag && sfb < 22 { PRETAB[sfb] } else { 0 }
+			let pre = if gi.preflag && sfb < 22 {
+				PRETAB[sfb]
+			} else {
+				0
+			}
 			let qExp = baseGain - 2 * scaleShift * (scfLong[sfb] + pre)
 			let gain = FastExp2Quarter(qExp)
 			var k = start
@@ -125,7 +141,11 @@ fun RequantizeCore(srIdx: I64, gi: GranuleInfo, isSrc: Slice[I64], scfLong: Slic
 		for sfb < 8 {
 			let start = sfbLong[sfb]
 			let end = sfbLong[sfb + 1]
-			let pre = if gi.preflag && sfb < 22 { PRETAB[sfb] } else { 0 }
+			let pre = if gi.preflag && sfb < 22 {
+				PRETAB[sfb]
+			} else {
+				0
+			}
 			let qExp = baseGain - 2 * scaleShift * (scfLong[sfb] + pre)
 			let gain = FastExp2Quarter(qExp)
 			var k = start
@@ -162,7 +182,11 @@ fun RequantizeCore(srIdx: I64, gi: GranuleInfo, isSrc: Slice[I64], scfLong: Slic
 				if idx < MAX_SAMPLES_PER_GR {
 					let sv = isSrc[idx]
 					let outPos = bandStart * 3 + w * bandWidth + b
-					let mag = if sv != 0 { Pow43(if sv < 0 { -sv } else { sv }) * gain } else { 0.0 }
+					let mag = if sv != 0 {
+						Pow43(if sv < 0 { -sv } else { sv }) * gain
+					} else {
+						0.0
+					}
 					let val = if sv < 0 { -mag } else { mag }
 					if outPos < MAX_SAMPLES_PER_GR {
 						reorderTmp[outPos] = val
@@ -186,8 +210,8 @@ fun RequantizeCore(srIdx: I64, gi: GranuleInfo, isSrc: Slice[I64], scfLong: Slic
 /// Applies M/S and Intensity joint-stereo processing in-place on `xrL` / `xrR`.
 @NoGC
 fun StereoProcessCore(modeExt: I64, srIdx: I64, xrL: Slice[F64], xrR: Slice[F64], rzeroR: I64, scfLongR: Slice[I64]) {
-	let msStereo = modeExt & 0x02 != 0
-	let intensityStereo = modeExt & 0x01 != 0
+	let msStereo = (modeExt & 0x02) != 0
+	let intensityStereo = (modeExt & 0x01) != 0
 	if msStereo {
 		let invSqrt2 = 0.7071067811865476
 		var i: I64 = 0
@@ -227,8 +251,14 @@ fun StereoProcessCore(modeExt: I64, srIdx: I64, xrL: Slice[F64], xrR: Slice[F64]
 /// Applies MPEG-1 Layer III 8-tap alias reduction butterflies across subband boundaries.
 @NoGC
 fun AntialiasCore(gi: GranuleInfo, xr: Slice[F64]) {
-	if gi.windowSwitching && gi.blockType == 2 && !gi.mixedBlock { return }
-	let sbLimit = if gi.windowSwitching && gi.blockType == 2 && gi.mixedBlock { 1 } else { 31 }
+	if gi.windowSwitching && gi.blockType == 2 && !gi.mixedBlock {
+		return
+	}
+	let sbLimit = if gi.windowSwitching && gi.blockType == 2 && gi.mixedBlock {
+		1
+	} else {
+		31
+	}
 	var sb: I64 = 0
 	for sb < sbLimit {
 		let base = (sb + 1) * SLOTS_PER_GR
@@ -260,7 +290,11 @@ fun Imdct36(src: Slice[F64], srcOff: I64, dst: Slice[F64], win: Slice[F64]) {
 			if r < 0 {
 				r += 144
 			}
-			let c = if r < 72 { COS_PI_72[r] } else { -COS_PI_72[r - 72] }
+			let c = if r < 72 {
+				COS_PI_72[r]
+			} else {
+				-COS_PI_72[r - 72]
+			}
 			sum += src[srcOff + k] * c
 			step += stride
 			k += 1
@@ -318,7 +352,7 @@ fun HybridImdctCore(gi: GranuleInfo, xr: Slice[F64], overlap: Slice[F64], tmpOut
 		for t < SLOTS_PER_GR {
 			var val = tmpOut[t] + overlap[off + t]
 			// Frequency inversion for odd samples of odd subbands (ISO/IEC 11172-3 §2.4.3.4.11).
-			if sb & 1 == 1 && t & 1 == 1 {
+			if (sb & 1) == 1 && (t & 1) == 1 {
 				val = -val
 			}
 			hybridOut[off + t] = val

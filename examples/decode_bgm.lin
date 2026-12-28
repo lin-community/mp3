@@ -17,9 +17,9 @@ fun PushAscii(out: List[U8], s: String) {
 }
 
 fun PushSyncsafe(out: List[U8], v: I64) {
-	out.Push((v >> 21 & 0x7F) as U8)
-	out.Push((v >> 14 & 0x7F) as U8)
-	out.Push((v >> 7 & 0x7F) as U8)
+	out.Push(((v >> 21) & 0x7F) as U8)
+	out.Push(((v >> 14) & 0x7F) as U8)
+	out.Push(((v >> 7) & 0x7F) as U8)
 	out.Push((v & 0x7F) as U8)
 }
 
@@ -34,7 +34,7 @@ fun AppendBytes(dst: List[U8], src: List[U8]) {
 fun PushBits(bits: List[I64], val: I64, count: I64) {
 	var i = count - 1
 	for i >= 0 {
-		bits.Push(val >> i & 1)
+		bits.Push((val >> i) & 1)
 		i -= 1
 	}
 }
@@ -48,7 +48,7 @@ fun PackBits(bits: List[I64], byteCount: I64) -> List[U8] {
 		for k < 8 {
 			let idx = bi * 8 + k
 			let bit = if idx < bits.Len() { bits[idx] } else { 0 }
-			byteVal = byteVal << 1 | bit & 1
+			byteVal = (byteVal << 1) | (bit & 1)
 			k += 1
 		}
 		out.Push(byteVal as U8)
@@ -78,7 +78,7 @@ fun MakeSyntheticMpeg1L3Frame(pattern: U8) -> List[U8] {
 	let frame: List[U8] = []
 	frame.Push(0xFFu8)
 	frame.Push(0xFBu8)
-	frame.Push((9 << 4 | 0 << 2) as U8)
+	frame.Push(((9 << 4) | (0 << 2)) as U8)
 	frame.Push((3 << 6) as U8)
 
 	let bits: List[I64] = []
@@ -172,7 +172,7 @@ pub fun Main() -> I64 {
 		i += 1
 	}
 
-	Println("ID3: title=\"${tag.title}\" artist=\"${tag.artist}\" album=\"${tag.album}\"")
+	Println(#"ID3: title="$#{tag.title}" artist="$#{tag.artist}" album="$#{tag.album}""#)
 	Println("MP3: ${info.sampleRate}Hz ch=${info.channels} ${info.bitrateKbps}kbps frames=${info.frameCount} vbr=${info.isVbr}")
 	Println("PCM: samples=${pcm.samples.Len()} frames=${pcm.FrameCount()} peak=${peak}")
 	0

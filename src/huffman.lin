@@ -9,18 +9,22 @@ struct BitReadRes {
 fun ReadBitAt(buf: Slice[U8], bitPos: I64) -> I64 {
 	let byteIdx = bitPos >> 3
 	let shift = 7 - (bitPos & 7)
-	buf[byteIdx] as I64 >> shift & 1
+	((buf[byteIdx] as I64) >> shift) & 1
 }
 
 @NoGC
 fun ReadBitVal(buf: Slice[U8], pos: I64, end: I64) -> BitReadRes {
-	if pos >= end { return BitReadRes{ value: 0; pos: pos } }
+	if pos >= end {
+		return BitReadRes{ value: 0; pos: pos }
+	}
 	BitReadRes{ value: ReadBitAt(buf, pos); pos: pos + 1 }
 }
 
 @NoGC
 fun ReadBitsVal(buf: Slice[U8], pos: I64, end: I64, count: I64) -> BitReadRes {
-	if count <= 0 { return BitReadRes{ value: 0; pos: pos } }
+	if count <= 0 {
+		return BitReadRes{ value: 0; pos: pos }
+	}
 	var p = pos
 	var acc: I64 = 0
 	var i: I64 = 0
@@ -28,7 +32,7 @@ fun ReadBitsVal(buf: Slice[U8], pos: I64, end: I64, count: I64) -> BitReadRes {
 		if p >= end {
 			acc = acc << 1
 		} else {
-			acc = acc << 1 | ReadBitAt(buf, p)
+			acc = (acc << 1) | ReadBitAt(buf, p)
 			p += 1
 		}
 		i += 1
@@ -43,12 +47,18 @@ fun DecodeTrieSymbolVal(buf: Slice[U8], pos: I64, end: I64, trie: Slice[I32]) ->
 	var p = pos
 	var steps: I64 = 0
 	for steps < 32 {
-		if p >= end { return BitReadRes{ value: -1; pos: p } }
-		if node < 0 || node >= nodeCount { return BitReadRes{ value: -1; pos: p } }
+		if p >= end {
+			return BitReadRes{ value: -1; pos: p }
+		}
+		if node < 0 || node >= nodeCount {
+			return BitReadRes{ value: -1; pos: p }
+		}
 		let bit = ReadBitAt(buf, p)
 		p += 1
 		let val = trie[node * 2 + bit] as I64
-		if val < 0 { return BitReadRes{ value: -val - 1; pos: p } }
+		if val < 0 {
+			return BitReadRes{ value: -val - 1; pos: p }
+		}
 		node = val
 		steps += 1
 	}
@@ -141,9 +151,9 @@ fun DecodeCount1Quad(buf: Slice[U8], pos: I64, end: I64, tableSelect: I64, dst: 
 		p = r.pos
 		sym = r.value ^ 0x0F
 	}
-	var v = sym >> 3 & 1
-	var w = sym >> 2 & 1
-	var x = sym >> 1 & 1
+	var v = (sym >> 3) & 1
+	var w = (sym >> 2) & 1
+	var x = (sym >> 1) & 1
 	var y = sym & 1
 	if v != 0 {
 		let r = ReadBitVal(buf, p, end)

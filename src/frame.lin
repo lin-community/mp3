@@ -7,7 +7,7 @@ fun ReadBeU32Frame(data: Slice[U8], off: I64) -> I64 {
 	let b1 = data[off + 1] as I64
 	let b2 = data[off + 2] as I64
 	let b3 = data[off + 3] as I64
-	b0 << 24 | b1 << 16 | b2 << 8 | b3
+	(b0 << 24) | (b1 << 16) | (b2 << 8) | b3
 }
 
 /// Parses a 4-byte MPEG-1 Layer III frame header starting at `data[pos]`.
@@ -20,29 +20,29 @@ fun ParseFrameHeader(data: Slice[U8], pos: I64) -> FrameHeader ! Mp3Error {
 	let b1 = data[pos + 1] as I64
 	let b2 = data[pos + 2] as I64
 	let b3 = data[pos + 3] as I64
-	if b0 != 0xFF || b1 & 0xE0 != 0xE0 {
+	if b0 != 0xFF || (b1 & 0xE0) != 0xE0 {
 		return .Err(MakeErr(.InvalidFrame, "missing MPEG frame sync"))
 	}
-	let version = b1 >> 3 & 0x03
+	let version = (b1 >> 3) & 0x03
 	if version != 0x03 {
 		return .Err(MakeErr(.UnsupportedFormat, "only MPEG-1 is supported"))
 	}
-	let layer = b1 >> 1 & 0x03
+	let layer = (b1 >> 1) & 0x03
 	if layer != 0x01 {
 		return .Err(MakeErr(.UnsupportedFormat, "only Layer III is supported"))
 	}
-	let hasCrc = b1 & 0x01 == 0
-	let bitrateIdx = b2 >> 4 & 0x0F
+	let hasCrc = (b1 & 0x01) == 0
+	let bitrateIdx = (b2 >> 4) & 0x0F
 	if bitrateIdx == 0 || bitrateIdx == 15 {
 		return .Err(MakeErr(.InvalidFrame, "invalid or free-format bitrate index"))
 	}
-	let srIdx = b2 >> 2 & 0x03
+	let srIdx = (b2 >> 2) & 0x03
 	if srIdx == 3 {
 		return .Err(MakeErr(.InvalidFrame, "reserved sample rate index"))
 	}
-	let padding = b2 >> 1 & 0x01
-	let channelMode = b3 >> 6 & 0x03
-	let modeExt = b3 >> 4 & 0x03
+	let padding = (b2 >> 1) & 0x01
+	let channelMode = (b3 >> 6) & 0x03
+	let modeExt = (b3 >> 4) & 0x03
 	let bitrateKbps = MPEG1_L3_BITRATES[bitrateIdx]
 	let sampleRate = MPEG1_SAMPLE_RATES[srIdx]
 	let frameSize = 144000 * bitrateKbps / sampleRate + padding
@@ -75,7 +75,7 @@ fun FindNextFrame(data: Slice[U8], start: I64, end: I64) -> I64 ! Mp3Error {
 	var firstValid: I64 = -1
 	var lastUnsupported = false
 	for pos + 4 <= limit {
-		if data[pos] == 0xFFu8 && data[pos + 1] as I64 & 0xE0 == 0xE0 {
+		if data[pos] == 0xFFu8 && ((data[pos + 1] as I64) & 0xE0) == 0xE0 {
 			match ParseFrameHeader(data, pos) {
 				.Ok(hdr) => {
 					if pos + hdr.frameSize <= limit {
@@ -108,7 +108,9 @@ fun FindNextFrame(data: Slice[U8], start: I64, end: I64) -> I64 ! Mp3Error {
 		}
 		pos += 1
 	}
-	if firstValid >= 0 { return .Ok(firstValid) }
+	if firstValid >= 0 {
+		return .Ok(firstValid)
+	}
 	if lastUnsupported {
 		return .Err(MakeErr(.UnsupportedFormat, "no supported MPEG-1 Layer III frame found"))
 	}
@@ -127,7 +129,8 @@ fun EmptyXingInfo() -> XingInfo {
 }
 
 fun MatchAscii4Frame(data: Slice[U8], off: I64, a: U8, b: U8, c: U8, d: U8) -> Bool {
-	off >= 0 && off + 4 <= data.Len() && data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
+	off >= 0 && off + 4 <= data.Len() && data[off] == a && data[off + 1] == b &&
+		data[off + 2] == c && data[off + 3] == d
 }
 
 /// Parses an optional Xing/Info or VBRI VBR header embedded in the first audio frame.
@@ -145,12 +148,12 @@ fun ParseXingHeader(data: Slice[U8], frameStart: I64, hdr: FrameHeader) -> XingI
 			var frames: I64 = 0
 			var hasBytes = false
 			var bytes: I64 = 0
-			if flags & 0x01 != 0 && off + 4 <= frameEnd && off + 4 <= data.Len() {
+			if (flags & 0x01) != 0 && off + 4 <= frameEnd && off + 4 <= data.Len() {
 				hasFrames = true
 				frames = ReadBeU32Frame(data, off)
 				off += 4
 			}
-			if flags & 0x02 != 0 && off + 4 <= frameEnd && off + 4 <= data.Len() {
+			if (flags & 0x02) != 0 && off + 4 <= frameEnd && off + 4 <= data.Len() {
 				hasBytes = true
 				bytes = ReadBeU32Frame(data, off)
 			}
@@ -166,7 +169,8 @@ fun ParseXingHeader(data: Slice[U8], frameStart: I64, hdr: FrameHeader) -> XingI
 	}
 	// VBRI header sits at a fixed offset of 4 + 32 bytes from frame start.
 	let vbriOff = frameStart + 36
-	if vbriOff + 18 <= frameEnd && vbriOff + 18 <= data.Len() && MatchAscii4Frame(data, vbriOff, 0x56u8, 0x42u8, 0x52u8, 0x49u8) {
+	if vbriOff + 18 <= frameEnd && vbriOff + 18 <= data.Len() &&
+			MatchAscii4Frame(data, vbriOff, 0x56u8, 0x42u8, 0x52u8, 0x49u8) {
 		let bytes = ReadBeU32Frame(data, vbriOff + 10)
 		let frames = ReadBeU32Frame(data, vbriOff + 14)
 		return XingInfo{
@@ -341,9 +345,13 @@ fun ParseSideInfo(data: Slice[U8], sideStart: I64, channels: I64) -> SideInfo {
 
 /// Checks whether `declaredFrames * 1152 * channels` exceeds `maxDecodedSamples` without I64 overflow.
 fun CheckSampleBudget(declaredFrames: I64, channels: I64, maxDecodedSamples: I64) -> Bool {
-	if declaredFrames < 0 || channels <= 0 || maxDecodedSamples < 0 { return false }
+	if declaredFrames < 0 || channels <= 0 || maxDecodedSamples < 0 {
+		return false
+	}
 	let samplesPerFrame = MPEG1_SAMPLES_PER_FRAME * channels
-	if declaredFrames > maxDecodedSamples / samplesPerFrame { return false }
+	if declaredFrames > maxDecodedSamples / samplesPerFrame {
+		return false
+	}
 	true
 }
 
@@ -394,7 +402,11 @@ pub fun InspectMp3(data: Slice[U8]) -> Mp3Info ! Mp3Error {
 		} else {
 			firstHdr.bitrateKbps
 		}
-		let finalBitrate = if avgBitrate > 0 { avgBitrate } else { firstHdr.bitrateKbps }
+		let finalBitrate = if avgBitrate > 0 {
+			avgBitrate
+		} else {
+			firstHdr.bitrateKbps
+		}
 		return .Ok(Mp3Info{
 			sampleRate: firstHdr.sampleRate
 			channels: firstHdr.channels
@@ -406,12 +418,14 @@ pub fun InspectMp3(data: Slice[U8]) -> Mp3Info ! Mp3Error {
 	var pos = firstPos
 	var frameCount: I64 = 0
 	var bitrateSum: I64 = 0
-	var firstBitrate = firstHdr.bitrateKbps
+	let firstBitrate = firstHdr.bitrateKbps
 	var isVbr = false
 	for pos + 4 <= audioEnd {
 		match ParseFrameHeader(data, pos) {
 			.Ok(hdr) => {
-				if pos + hdr.frameSize > audioEnd { break }
+				if pos + hdr.frameSize > audioEnd {
+					break
+				}
 				if hdr.bitrateKbps != firstBitrate {
 					isVbr = true
 				}

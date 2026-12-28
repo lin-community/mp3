@@ -11,7 +11,7 @@ fun BuildBenchFrame(bitrateIdx: I64, srIdx: I64, channelMode: I64, pattern: U8) 
 	let out: List[U8] = []
 	out.Push(0xFFu8)
 	out.Push(0xFBu8)
-	out.Push((bitrateIdx << 4 | srIdx << 2) as U8)
+	out.Push(((bitrateIdx << 4) | (srIdx << 2)) as U8)
 	out.Push((channelMode << 6) as U8)
 	var i: I64 = 0
 	for i < sideLen {
@@ -44,7 +44,9 @@ fun BuildBenchStream(frameCount: I64) -> List[U8] {
 fun BuildBenchId3v2() -> List[U8] {
 	let frames: List[U8] = []
 	let ids: List[String] = ["TIT2", "TPE1", "TALB", "TDRC"]
-	let vals: List[String] = ["Benchmark Track Title", "Lin Community Audio", "Pure Lin Album", "2026-12-23"]
+	let vals: List[String] = [
+		"Benchmark Track Title", "Lin Community Audio", "Pure Lin Album", "2026-12-23",
+	]
 	var fi: I64 = 0
 	for fi < ids.Len() {
 		let idb = ids[fi].Bytes()
@@ -55,9 +57,9 @@ fun BuildBenchId3v2() -> List[U8] {
 			k += 1
 		}
 		let sz = 1 + vb.Len()
-		frames.Push((sz >> 21 & 0x7F) as U8)
-		frames.Push((sz >> 14 & 0x7F) as U8)
-		frames.Push((sz >> 7 & 0x7F) as U8)
+		frames.Push(((sz >> 21) & 0x7F) as U8)
+		frames.Push(((sz >> 14) & 0x7F) as U8)
+		frames.Push(((sz >> 7) & 0x7F) as U8)
 		frames.Push((sz & 0x7F) as U8)
 		frames.Push(0u8)
 		frames.Push(0u8)
@@ -71,9 +73,9 @@ fun BuildBenchId3v2() -> List[U8] {
 	}
 	let out: List[U8] = [0x49u8, 0x44u8, 0x33u8, 4u8, 0u8, 0u8]
 	let total = frames.Len()
-	out.Push((total >> 21 & 0x7F) as U8)
-	out.Push((total >> 14 & 0x7F) as U8)
-	out.Push((total >> 7 & 0x7F) as U8)
+	out.Push(((total >> 21) & 0x7F) as U8)
+	out.Push(((total >> 14) & 0x7F) as U8)
+	out.Push(((total >> 7) & 0x7F) as U8)
 	out.Push((total & 0x7F) as U8)
 	var i: I64 = 0
 	for i < frames.Len() {
@@ -88,12 +90,12 @@ fun BenchSyncFrames1k(b: ^testing.Bench) {
 	let stream = BuildBenchStream(1000)
 	let slice = stream.AsSlice()
 	b.SetBytes(stream.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match InspectMp3(slice) {
 			.Ok(info) => b.Keep(info.frameCount)
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -102,12 +104,12 @@ fun BenchParseId3v2(b: ^testing.Bench) {
 	let slice = tag.AsSlice()
 	let limits = Mp3Limits.Default()
 	b.SetBytes(tag.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match ParseId3(slice, limits) {
 			.Ok(parsed) => b.Keep(parsed.title.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -115,12 +117,12 @@ fun BenchDecodeFrameMono(b: ^testing.Bench) {
 	let frame = BuildBenchFrame(9, 0, 3, 0x35u8)
 	let slice = frame.AsSlice()
 	b.SetBytes(frame.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeMp3(slice) {
 			.Ok(buf) => b.Keep(buf.samples.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -128,10 +130,10 @@ fun BenchDecodeShortMp3(b: ^testing.Bench) {
 	let stream = BuildBenchStream(8)
 	let slice = stream.AsSlice()
 	b.SetBytes(stream.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeMp3(slice) {
 			.Ok(buf) => b.Keep(buf.samples.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }

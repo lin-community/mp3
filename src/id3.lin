@@ -13,10 +13,10 @@ fun ReadSyncsafeU32(data: Slice[U8], off: I64) -> I64 ! Mp3Error {
 	let b1 = data[off + 1] as I64
 	let b2 = data[off + 2] as I64
 	let b3 = data[off + 3] as I64
-	if b0 & 0x80 != 0 || b1 & 0x80 != 0 || b2 & 0x80 != 0 || b3 & 0x80 != 0 {
+	if (b0 & 0x80) != 0 || (b1 & 0x80) != 0 || (b2 & 0x80) != 0 || (b3 & 0x80) != 0 {
 		return .Err(MakeErr(.InvalidId3, "invalid syncsafe byte (MSB must be zero)"))
 	}
-	.Ok(b0 << 21 | b1 << 14 | b2 << 7 | b3)
+	.Ok((b0 << 21) | (b1 << 14) | (b2 << 7) | b3)
 }
 
 fun ReadId3BeU32(data: Slice[U8], off: I64) -> I64 {
@@ -24,7 +24,7 @@ fun ReadId3BeU32(data: Slice[U8], off: I64) -> I64 {
 	let b1 = data[off + 1] as I64
 	let b2 = data[off + 2] as I64
 	let b3 = data[off + 3] as I64
-	b0 << 24 | b1 << 16 | b2 << 8 | b3
+	(b0 << 24) | (b1 << 16) | (b2 << 8) | b3
 }
 
 fun HasId3v2Header(data: Slice[U8]) -> Bool {
@@ -32,7 +32,9 @@ fun HasId3v2Header(data: Slice[U8]) -> Bool {
 }
 
 fun HasId3v1Footer(data: Slice[U8]) -> Bool {
-	if data.Len() < ID3V1_SIZE { return false }
+	if data.Len() < ID3V1_SIZE {
+		return false
+	}
 	let off = data.Len() - ID3V1_SIZE
 	data[off] == 0x54u8 && data[off + 1] == 0x41u8 && data[off + 2] == 0x47u8
 }
@@ -43,7 +45,9 @@ fun Id3v2TotalSize(data: Slice[U8], limits: Mp3Limits) -> I64 ! Mp3Error {
 	if limits.maxId3Bytes < 0 {
 		return .Err(MakeErr(.LimitExceeded, "maxId3Bytes must be non-negative"))
 	}
-	if !HasId3v2Header(data) { return .Ok(0) }
+	if !HasId3v2Header(data) {
+		return .Ok(0)
+	}
 	let major = data[3] as I64
 	let flags = data[5] as I64
 	let bodySize = match ReadSyncsafeU32(data, 6) {
@@ -52,7 +56,11 @@ fun Id3v2TotalSize(data: Slice[U8], limits: Mp3Limits) -> I64 ! Mp3Error {
 			return .Err(e)
 		}
 	}
-	let footerSize = if major == 4 && flags & 0x10 != 0 { 10 } else { 0 }
+	let footerSize = if major == 4 && (flags & 0x10) != 0 {
+		10
+	} else {
+		0
+	}
 	if bodySize > limits.maxId3Bytes || ID3V2_HEADER_SIZE + footerSize > limits.maxId3Bytes - bodySize {
 		return .Err(MakeErr(.LimitExceeded, "ID3v2 tag exceeds maxId3Bytes"))
 	}
@@ -96,17 +104,17 @@ fun PushUtf8CodePoint(sb: StringBuilder, cp: I64) {
 	} else if cp < 0x80 {
 		sb.AppendByte(cp as U8)
 	} else if cp < 0x800 {
-		sb.AppendByte((0xC0 | cp >> 6) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	} else if cp < 0x10000 {
-		sb.AppendByte((0xE0 | cp >> 12) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	} else {
-		sb.AppendByte((0xF0 | cp >> 18) as U8)
-		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	}
 }
 
@@ -119,7 +127,9 @@ fun DecodeLatin1(bytes: Slice[U8], start: I64, end: I64) -> String {
 	var i = start
 	for i < e {
 		let b = bytes[i] as I64
-		if b == 0 { break }
+		if b == 0 {
+			break
+		}
 		PushUtf8CodePoint(sb, b)
 		i += 1
 	}
@@ -135,7 +145,9 @@ fun DecodeUtf8Trim(bytes: Slice[U8], start: I64, end: I64) -> String {
 	var i = start
 	for i < e {
 		let b = bytes[i]
-		if b == 0u8 { break }
+		if b == 0u8 {
+			break
+		}
 		sb.AppendByte(b)
 		i += 1
 	}
@@ -158,13 +170,23 @@ fun DecodeUtf16(bytes: Slice[U8], start: I64, end: I64, defaultBigEndian: Bool) 
 	}
 	let sb = StringBuilder.New()
 	for pos + 1 < end {
-		let u = if bigEndian { bytes[pos] as I64 << 8 | bytes[pos + 1] as I64 } else { bytes[pos] as I64 | bytes[pos + 1] as I64 << 8 }
+		let u = if bigEndian {
+			((bytes[pos] as I64) << 8) | (bytes[pos + 1] as I64)
+		} else {
+			(bytes[pos] as I64) | ((bytes[pos + 1] as I64) << 8)
+		}
 		pos += 2
-		if u == 0 { break }
+		if u == 0 {
+			break
+		}
 		if u >= 0xD800 && u <= 0xDBFF && pos + 1 < end {
-			let lo = if bigEndian { bytes[pos] as I64 << 8 | bytes[pos + 1] as I64 } else { bytes[pos] as I64 | bytes[pos + 1] as I64 << 8 }
+			let lo = if bigEndian {
+				((bytes[pos] as I64) << 8) | (bytes[pos + 1] as I64)
+			} else {
+				(bytes[pos] as I64) | ((bytes[pos + 1] as I64) << 8)
+			}
 			if lo >= 0xDC00 && lo <= 0xDFFF {
-				let cp = 0x10000 + (u - 0xD800 << 10) + (lo - 0xDC00)
+				let cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
 				PushUtf8CodePoint(sb, cp)
 				pos += 2
 			} else {
@@ -180,7 +202,9 @@ fun DecodeUtf16(bytes: Slice[U8], start: I64, end: I64, defaultBigEndian: Bool) 
 }
 
 fun DecodeId3Text(payload: Slice[U8]) -> String {
-	if payload.Len() == 0 { return "" }
+	if payload.Len() == 0 {
+		return ""
+	}
 	let enc = payload[0] as I64
 	if enc == 0 {
 		DecodeLatin1(payload, 1, payload.Len())
@@ -201,16 +225,22 @@ fun FrameIdEquals(buf: Slice[U8], off: I64, c0: U8, c1: U8, c2: U8, c3: U8) -> B
 
 fun ParseApicCover(payload: Slice[U8], maxBytes: I64) -> List[U8] ! Mp3Error {
 	let empty: List[U8] = []
-	if payload.Len() < 4 { return .Ok(empty) }
+	if payload.Len() < 4 {
+		return .Ok(empty)
+	}
 	let enc = payload[0] as I64
 	var pos: I64 = 1
 	// Skip NUL-terminated ASCII MIME type.
 	for pos < payload.Len() && payload[pos] != 0u8 {
 		pos += 1
 	}
-	if pos >= payload.Len() { return .Ok(empty) }
+	if pos >= payload.Len() {
+		return .Ok(empty)
+	}
 	pos += 1 // Skip MIME NUL.
-	if pos >= payload.Len() { return .Ok(empty) }
+	if pos >= payload.Len() {
+		return .Ok(empty)
+	}
 	pos += 1 // Skip picture type byte.
 	// Skip NUL-terminated description (double-NUL for UTF-16).
 	if enc == 1 || enc == 2 {
@@ -229,7 +259,9 @@ fun ParseApicCover(payload: Slice[U8], maxBytes: I64) -> List[U8] ! Mp3Error {
 			pos += 1
 		}
 	}
-	if pos >= payload.Len() { return .Ok(empty) }
+	if pos >= payload.Len() {
+		return .Ok(empty)
+	}
 	let coverLen = payload.Len() - pos
 	if coverLen > maxBytes {
 		return .Err(MakeErr(.LimitExceeded, "APIC cover exceeds maxId3Bytes"))
@@ -246,12 +278,30 @@ fun DecodeId3v1Field(data: Slice[U8], start: I64, len: I64) -> String {
 }
 
 fun ApplyId3v1(data: Slice[U8], tag: Id3Tag) -> Id3Tag {
-	if !HasId3v1Footer(data) { return tag }
+	if !HasId3v1Footer(data) {
+		return tag
+	}
 	let off = data.Len() - ID3V1_SIZE
-	let title = if tag.title.Len() == 0 { DecodeId3v1Field(data, off + 3, 30) } else { tag.title }
-	let artist = if tag.artist.Len() == 0 { DecodeId3v1Field(data, off + 33, 30) } else { tag.artist }
-	let album = if tag.album.Len() == 0 { DecodeId3v1Field(data, off + 63, 30) } else { tag.album }
-	let year = if tag.year.Len() == 0 { DecodeId3v1Field(data, off + 93, 4) } else { tag.year }
+	let title = if tag.title.Len() == 0 {
+		DecodeId3v1Field(data, off + 3, 30)
+	} else {
+		tag.title
+	}
+	let artist = if tag.artist.Len() == 0 {
+		DecodeId3v1Field(data, off + 33, 30)
+	} else {
+		tag.artist
+	}
+	let album = if tag.album.Len() == 0 {
+		DecodeId3v1Field(data, off + 63, 30)
+	} else {
+		tag.album
+	}
+	let year = if tag.year.Len() == 0 {
+		DecodeId3v1Field(data, off + 93, 4)
+	} else {
+		tag.year
+	}
 	Id3Tag{
 		title: title
 		artist: artist
@@ -283,7 +333,11 @@ pub fun ParseId3(data: Slice[U8], limits: Mp3Limits) -> Id3Tag ! Mp3Error {
 		if major != 3 && major != 4 {
 			return .Err(MakeErr(.InvalidId3, "unsupported ID3v2 major version: " + major.ToString()))
 		}
-		let footerSize = if major == 4 && flags & 0x10 != 0 { 10 } else { 0 }
+		let footerSize = if major == 4 && (flags & 0x10) != 0 {
+			10
+		} else {
+			0
+		}
 		if bodySize > limits.maxId3Bytes || ID3V2_HEADER_SIZE + footerSize > limits.maxId3Bytes - bodySize {
 			return .Err(MakeErr(.LimitExceeded, "ID3v2 tag exceeds maxId3Bytes"))
 		}
@@ -291,9 +345,13 @@ pub fun ParseId3(data: Slice[U8], limits: Mp3Limits) -> Id3Tag ! Mp3Error {
 		if bodyEnd + footerSize > data.Len() {
 			return .Err(MakeErr(.InvalidId3, "ID3v2 tag truncated"))
 		}
-		let tagUnsync = flags & 0x80 != 0
-		let hasExtHeader = flags & 0x40 != 0
-		let bodyBuf = if tagUnsync && major == 3 { RemoveUnsync(data, ID3V2_HEADER_SIZE, bodyEnd) } else { CopySliceRange(data, ID3V2_HEADER_SIZE, bodyEnd) }
+		let tagUnsync = (flags & 0x80) != 0
+		let hasExtHeader = (flags & 0x40) != 0
+		let bodyBuf = if tagUnsync && major == 3 {
+			RemoveUnsync(data, ID3V2_HEADER_SIZE, bodyEnd)
+		} else {
+			CopySliceRange(data, ID3V2_HEADER_SIZE, bodyEnd)
+		}
 		let body = bodyBuf.AsSlice()
 		var pos: I64 = 0
 		if hasExtHeader {
@@ -339,8 +397,8 @@ pub fun ParseId3(data: Slice[U8], limits: Mp3Limits) -> Id3Tag ! Mp3Error {
 				return .Err(MakeErr(.InvalidId3, "ID3v2 frame exceeds tag body"))
 			}
 			let dataEnd = dataStart + frameSize
-			let frameUnsync = major == 4 && (frameFlagsLo & 0x02 != 0 || tagUnsync)
-			let hasDataLen = major == 4 && frameFlagsLo & 0x01 != 0
+			let frameUnsync = major == 4 && ((frameFlagsLo & 0x02) != 0 || tagUnsync)
+			let hasDataLen = major == 4 && (frameFlagsLo & 0x01) != 0
 			var pStart = dataStart
 			if hasDataLen {
 				if frameSize < 4 {
@@ -357,10 +415,15 @@ pub fun ParseId3(data: Slice[U8], limits: Mp3Limits) -> Id3Tag ! Mp3Error {
 			let isTitle = FrameIdEquals(body, pos, 0x54u8, 0x49u8, 0x54u8, 0x32u8)
 			let isArtist = FrameIdEquals(body, pos, 0x54u8, 0x50u8, 0x45u8, 0x31u8)
 			let isAlbum = FrameIdEquals(body, pos, 0x54u8, 0x41u8, 0x4Cu8, 0x42u8)
-			let isYear = FrameIdEquals(body, pos, 0x54u8, 0x59u8, 0x45u8, 0x52u8) || FrameIdEquals(body, pos, 0x54u8, 0x44u8, 0x52u8, 0x43u8)
+			let isYear = FrameIdEquals(body, pos, 0x54u8, 0x59u8, 0x45u8, 0x52u8) ||
+				FrameIdEquals(body, pos, 0x54u8, 0x44u8, 0x52u8, 0x43u8)
 			let isApic = FrameIdEquals(body, pos, 0x41u8, 0x50u8, 0x49u8, 0x43u8)
 			if isTitle || isArtist || isAlbum || isYear || isApic {
-				let framePayloadBuf = if frameUnsync { RemoveUnsync(body, pStart, dataEnd) } else { CopySliceRange(body, pStart, dataEnd) }
+				let framePayloadBuf = if frameUnsync {
+					RemoveUnsync(body, pStart, dataEnd)
+				} else {
+					CopySliceRange(body, pStart, dataEnd)
+				}
 				let framePayload = framePayloadBuf.AsSlice()
 				if isTitle {
 					tag.title = DecodeId3Text(framePayload)
