@@ -326,6 +326,7 @@ fun AssertAllFiniteAndBounded(t: ^testing.Test, buf: audio.AudioBuffer) {
 // Layer 3 (placed FIRST per C19): 4-worker concurrent --race safety test
 // ----------------------------------------------------------------------------
 
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentDecodeAndInspectRace(t: ^testing.Test) {
 	let mp3Data = MakeMp3Stream(2, 9, 0, 3, 0)

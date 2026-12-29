@@ -5,33 +5,15 @@ import audio
 const MAIN_DATA_BUF_CAP: I64 = 4096
 
 fun MakeZeroI64(n: I64) -> List[I64] {
-	let out = List[I64].WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		out.Push(0)
-		i += 1
-	}
-	out
+	AllocZeroI64Simd(n)
 }
 
 fun MakeZeroF64(n: I64) -> List[F64] {
-	let out = List[F64].WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		out.Push(0.0)
-		i += 1
-	}
-	out
+	AllocZeroF64Simd(n)
 }
 
 fun MakeZeroU8(n: I64) -> List[U8] {
-	let out = List[U8].WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		out.Push(0u8)
-		i += 1
-	}
-	out
+	AllocZeroU8Simd(n)
 }
 
 struct DecoderState {
@@ -220,11 +202,7 @@ fun DecodeHuffmanCore(
 	gi: GranuleInfo,
 	isDst: Slice[I64],
 ) -> HuffDecodeRes {
-	var i: I64 = 0
-	for i < MAX_SAMPLES_PER_GR {
-		isDst[i] = 0
-		i += 1
-	}
+	ZeroI64Simd(isDst)
 	let bigEnd = gi.bigValues * 2
 	var r1Start: I64 = 0
 	var r2Start: I64 = 0
@@ -429,40 +407,21 @@ fun DecodeFrameCore(
 				state.imdctOut.AsSlice(),
 				state.hybridR.AsSlice(),
 			)
-			var t: I64 = 0
-			for t < SLOTS_PER_GR {
-				var sb: I64 = 0
-				for sb < SUBBAND_COUNT {
-					state.sbTmp[sb] = state.hybridL[sb * SLOTS_PER_GR + t]
-					sb += 1
-				}
-				synthOffL = SynthSubbandCore(
-					state.sbTmp.AsSlice(),
-					state.synthVL.AsSlice(),
-					synthOffL,
-					state.pcmTmpL.AsSlice(),
-					t * SUBBAND_COUNT,
-				)
-				var sb2: I64 = 0
-				for sb2 < SUBBAND_COUNT {
-					state.sbTmp[sb2] = state.hybridR[sb2 * SLOTS_PER_GR + t]
-					sb2 += 1
-				}
-				synthOffR = SynthSubbandCore(
-					state.sbTmp.AsSlice(),
-					state.synthVR.AsSlice(),
-					synthOffR,
-					state.pcmTmpR.AsSlice(),
-					t * SUBBAND_COUNT,
-				)
-				t += 1
-			}
-			var s: I64 = 0
-			for s < MAX_SAMPLES_PER_GR {
-				outSamples.Push(SanitizeSample(state.pcmTmpL[s]))
-				outSamples.Push(SanitizeSample(state.pcmTmpR[s]))
-				s += 1
-			}
+			synthOffL = SynthGranuleSimd(
+				state.hybridL.AsSlice(),
+				state.synthVL.AsSlice(),
+				synthOffL,
+				state.pcmTmpL.AsSlice(),
+				state.sbTmp.AsSlice(),
+			)
+			synthOffR = SynthGranuleSimd(
+				state.hybridR.AsSlice(),
+				state.synthVR.AsSlice(),
+				synthOffR,
+				state.pcmTmpR.AsSlice(),
+				state.sbTmp.AsSlice(),
+			)
+			AppendSanitizedStereoSimd(outSamples, state.pcmTmpL.AsSlice(), state.pcmTmpR.AsSlice(), MAX_SAMPLES_PER_GR)
 		} else {
 			AntialiasCore(giL, state.xrL.AsSlice())
 			HybridImdctCore(
@@ -472,27 +431,14 @@ fun DecodeFrameCore(
 				state.imdctOut.AsSlice(),
 				state.hybridL.AsSlice(),
 			)
-			var t: I64 = 0
-			for t < SLOTS_PER_GR {
-				var sb: I64 = 0
-				for sb < SUBBAND_COUNT {
-					state.sbTmp[sb] = state.hybridL[sb * SLOTS_PER_GR + t]
-					sb += 1
-				}
-				synthOffL = SynthSubbandCore(
-					state.sbTmp.AsSlice(),
-					state.synthVL.AsSlice(),
-					synthOffL,
-					state.pcmTmpL.AsSlice(),
-					t * SUBBAND_COUNT,
-				)
-				t += 1
-			}
-			var s: I64 = 0
-			for s < MAX_SAMPLES_PER_GR {
-				outSamples.Push(SanitizeSample(state.pcmTmpL[s]))
-				s += 1
-			}
+			synthOffL = SynthGranuleSimd(
+				state.hybridL.AsSlice(),
+				state.synthVL.AsSlice(),
+				synthOffL,
+				state.pcmTmpL.AsSlice(),
+				state.sbTmp.AsSlice(),
+			)
+			AppendSanitizedMonoSimd(outSamples, state.pcmTmpL.AsSlice(), MAX_SAMPLES_PER_GR)
 		}
 		gr += 1
 	}
@@ -524,7 +470,27 @@ pub fun DecodeMp3WithLimits(data: Slice[U8], limits: Mp3Limits) -> audio.AudioBu
 		}
 	}
 	var state = NewDecoderState()
-	let samples: List[F64] = []
+	let estFrames = if xing.present && xing.hasFrames && xing.frames > 0 {
+		xing.frames
+	} else if firstHdr.frameSize > 0 && audioEnd > firstPos {
+		(audioEnd - firstPos) / firstHdr.frameSize
+	} else {
+		1
+	}
+	let cappedFrames = if estFrames > 256 {
+		256
+	} else if estFrames < 1 {
+		1
+	} else {
+		estFrames
+	}
+	let estSamples = cappedFrames * MPEG1_SAMPLES_PER_FRAME * firstHdr.channels
+	let initCap = if estSamples > limits.maxDecodedSamples {
+		limits.maxDecodedSamples
+	} else {
+		estSamples
+	}
+	let samples: List[F64] = List[F64].WithCapacity(initCap)
 	var pos = firstPos
 	var framesDecoded: I64 = 0
 	var skippedXing = false

@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 [Lin](https://github.com/linlang-dev/lin) 实现的 MPEG-1 Layer III（MP3）帧解码器、ID3v1/ID3v2.3/ID3v2.4 标签解析器与 Xing/Info/VBRI 信息检查器。零 `unsafe`、零 FFI，全部查表均使用 `.rodata` `const Slice[...]`。要求 Lin `>=0.22.0`。
+纯 [Lin](https://github.com/linlang-dev/lin) 实现的 MPEG-1 Layer III（MP3）帧解码器、ID3v1/ID3v2.3/ID3v2.4 标签解析器与 Xing/Info/VBRI 信息检查器。零 FFI（`[pure]`）、公开 API 零 `unsafe`（内部 `core.simd` 内核严格隔离在 `src/synth_simd.lin`），全部查表均使用 `.rodata` `const Slice[...]`。要求 Lin `>=0.22.0-rc.1`。
 
 ## 功能特性
 
@@ -10,16 +10,16 @@
 - **码流信息检查（`InspectMp3`）**：支持 MPEG-1 Layer III 帧同步与双帧校验重同步、Xing/Info 与 VBRI 头解析、平均码率与帧数统计。
 - **`@NoGC` 帧解码核心（`DecodeMp3`、`DecodeMp3WithLimits`）**：包含位蓄水池、比例因子、Huffman 解码、反量化、M/S 与强度联合立体声、抗混叠蝶形运算、36 点 / 3×12 点混合 IMDCT 与 32 子带多相合成滤波器组，输出样本严格有限且钳制在 `[-1.0, 1.0]` 的 `audio.AudioBuffer`。
 - **分配前硬预算（`Mp3Limits`）**：在分配输出缓冲前强制校验 `maxBytes`、`maxId3Bytes` 与 `maxDecodedSamples`（含伪造 Xing/VBRI 帧数防御）。
-- **近期优化（`0.1.3`–`0.1.4`）**：SIMD 加速多相合成滤波器组（`src/synth_simd.lin`）、`DecoderState` 缓冲 `WithCapacity` 预分配、清零 `WARN005`，以及利用 `IMDCT36` 对称性并用定长指针消除内层循环取模。
+- **近期优化（`0.1.6`）**：利用 `SYNTH_COS_MATRIX` 精确多相对称性（`64 -> 31` 行，0.0 数学误差）结合 4 行寄存器分块 `F64x2.Fma` 与单次固定 `SynthGranuleSimd`；预计算 `.rodata` 18×18 `IMDCT36_COS` 结合 6 行寄存器分块 `F64x2.Fma` 与单次固定 `HybridImdctSimd`；`F64x2` 向量化 M/S 立体声、输出限幅净化与 `U8x16`/`F64x2` 零初始化；`huffman.lin` 32 位快读位流。
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/mp3" = "0.1.4"
+"lin-community/mp3" = "0.1.6"
 ```
 
-要求 Lin `>=0.22.0`。依赖：`lin-community/audio >=0.1.3`。
+要求 Lin `>=0.22.0-rc.1`。依赖：`lin-community/audio >=0.1.3`。
 
 ## 快速开始
 
@@ -45,16 +45,16 @@ fun Run(rawBytes: Slice[U8]) {
 
 ## 性能基线（Performance Baselines）
 
-历史基线测于 `lin 0.20.2`（`aarch64-macos`），命令：`lin bench . --samples 5 --time 200ms`（早于 `0.1.3` SIMD 多相合成滤波与 `0.1.4` `DecoderState` 预分配 / `IMDCT36` 对称性优化）：
+Apple M6（`arm64`，`Lin 0.22.0-rc.1 --opt speed`，100% 纯 Lin `F64x2.Fma` / `U8x16` SIMD）：
 
-| 基准项 | 中位数 | 波动 | 均值 | 吞吐 | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchSyncFrames1k` | `146.5 us` | `17.4%` | `152.9 us` | `2.65 GB/s` | `0 B` | `0` |
-| `BenchParseId3v2` | `47.9 us` | `5.7%` | `46.8 us` | `2.3 MB/s` | `1.1 KB` | `35` |
-| `BenchDecodeFrameMono` | `22.5 ms` | `7.1%` | `22.2 ms` | `0.0 MB/s` | `252.9 KB` | `186` |
-| `BenchDecodeShortMp3` | `176.3 ms` | `6.2%` | `173.1 ms` | `0.0 MB/s` | `476.9 KB` | `189` |
+| 场景 | v0.1.5 | v0.1.6 | 加速比 | 实时倍率（44.1 kHz） |
+| :--- | ---: | ---: | :---: | :---: |
+| `DecodeFrameMono`（单帧，1,152 样本） | `237.8 us` | **`53.0 us`** | **4.49×** | **493×** |
+| `DecodeShortMp3`（8 帧单声道，9,216 样本） | `1063.1 us` | **`243.7 us`** | **4.36×** | **857×**（`30.5 us/帧`） |
+| `DecodeStereoActive`（16 帧 M/S 立体声，36,864 样本） | `5651.9 us` | **`2217.2 us`** | **2.55×** | **188×**（`138.6 us/帧`） |
+| `InspectMp3`（1,000 帧同步扫描） | `30.1 us` | **`30.1 us`** | `1.00×` | `13.9 GB/s` |
 
-说明：`BenchDecodeShortMp3` 解码 8 个单声道帧呈线性缩放（`8 × 22.5 ms ≈ 180 ms`）。上述 `lin 0.20.2` 历史基线早于 `0.1.3` 引入的 SIMD 合成滤波器以及 `0.1.4` 的 `IMDCT36` / 缓冲预分配优化。
+*同机 Apple M6 上，纯 DSP 核心（`IMDCT36 + 32 子带 PQMF`，不含位流解析与缓冲分配）的 `clang -O3` C 参考实现 8 帧耗时 `113.4 us`（`14.2 us/帧`），纯 Lin `mp3 0.1.6` 端到端完整解码（含 ID3/帧同步/位流/Huffman/内存分配，`243.7 us` = `30.5 us/帧`）已达到裸 C `-O3` DSP 核心的 `2.15×` 以内。*
 
 ## 已知限制（Known Limitations）
 

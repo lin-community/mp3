@@ -1,0 +1,174 @@
+//! Differential, NaN/Inf sanitization, IMDCT36/PQMF SIMD parity, and fast bit-reader tests for v0.1.6.
+
+import core.math
+import std.testing
+
+@Test
+fun TestHybridImdctSimdMatchesScalarAllBlockTypes(t: ^testing.Test) {
+	// Test Normal (0), Start (1), Short (2), Stop (3), and Mixed (2 + mixedBlock=true).
+	let cases: List[List[I64]] = [[0, 0, 0], [1, 1, 0], [1, 2, 0], [1, 3, 0], [1, 2, 1]]
+	var ci: I64 = 0
+	for ci < cases.Len() {
+		let gi = GranuleInfo{
+			part23Length: 0
+			bigValues: 0
+			globalGain: 128
+			scalefacCompress: 0
+			windowSwitching: cases[ci][0] != 0
+			blockType: cases[ci][1]
+			mixedBlock: cases[ci][2] != 0
+			tableSelect0: 0
+			tableSelect1: 0
+			tableSelect2: 0
+			subblockGain0: 0
+			subblockGain1: 0
+			subblockGain2: 0
+			region0Count: 0
+			region1Count: 0
+			preflag: false
+			scalefacScale: 0
+			count1TableSelect: 0
+		}
+		let xr = MakeZeroF64(576)
+		let ovSimd = MakeZeroF64(576)
+		let ovScalar = MakeZeroF64(576)
+		let hySimd = MakeZeroF64(576)
+		let hyScalar = MakeZeroF64(576)
+		let tmp = MakeZeroF64(36)
+		var i: I64 = 0
+		for i < 576 {
+			xr[i] = math.Sin((i + 1 + ci * 13) as F64 * 0.27) * 0.4
+			let ovInit = math.Cos((i + 3 + ci * 7) as F64 * 0.19) * 0.2
+			ovSimd[i] = ovInit
+			ovScalar[i] = ovInit
+			i += 1
+		}
+		HybridImdctSimd(gi, xr.AsSlice(), ovSimd.AsSlice(), tmp.AsSlice(), hySimd.AsSlice())
+		HybridImdctScalar(gi, xr.AsSlice(), ovScalar.AsSlice(), tmp.AsSlice(), hyScalar.AsSlice())
+		i = 0
+		for i < 576 {
+			t.Assert(math.Abs(hySimd[i] - hyScalar[i]) < 1e-12, "HybridImdctSimd mismatch case ${ci} idx ${i}")
+			t.Assert(math.Abs(ovSimd[i] - ovScalar[i]) < 1e-12, "HybridImdctSimd overlap mismatch case ${ci} idx ${i}")
+			i += 1
+		}
+		ci += 1
+	}
+}
+
+@Test
+fun TestSynthGranuleSimdMatchesScalarAcrossGranules(t: ^testing.Test) {
+	let vSimd = MakeZeroF64(1024)
+	let vScalar = MakeZeroF64(1024)
+	let pcmSimd = MakeZeroF64(576)
+	let pcmScalar = MakeZeroF64(576)
+	let sbTmp = MakeZeroF64(32)
+	let hybrid = MakeZeroF64(576)
+	var offSimd: I64 = 0
+	var offScalar: I64 = 0
+	var gr: I64 = 0
+	for gr < 3 {
+		var i: I64 = 0
+		for i < 576 {
+			hybrid[i] = math.Sin((i + gr * 97) as F64 * 0.17) * 0.35
+			i += 1
+		}
+		offSimd = SynthGranuleSimd(hybrid.AsSlice(), vSimd.AsSlice(), offSimd, pcmSimd.AsSlice(), sbTmp.AsSlice())
+		var tSlot: I64 = 0
+		for tSlot < 18 {
+			var sb: I64 = 0
+			for sb < 32 {
+				sbTmp[sb] = hybrid[sb * 18 + tSlot]
+				sb += 1
+			}
+			offScalar = SynthSubbandScalar(sbTmp.AsSlice(), vScalar.AsSlice(), offScalar, pcmScalar.AsSlice(), tSlot * 32)
+			tSlot += 1
+		}
+		t.Equal(offSimd, offScalar)
+		i = 0
+		for i < 576 {
+			t.Assert(math.Abs(pcmSimd[i] - pcmScalar[i]) < 1e-12, "SynthGranuleSimd mismatch gr ${gr} idx ${i}")
+			i += 1
+		}
+		gr += 1
+	}
+}
+
+@Test
+fun TestStereoMsAndSanitizeSimdEdgeCases(t: ^testing.Test) {
+	// Verify M/S stereo SIMD butterfly matches scalar reference.
+	let xrL = MakeZeroF64(576)
+	let xrR = MakeZeroF64(576)
+	let refL = MakeZeroF64(576)
+	let refR = MakeZeroF64(576)
+	let invSqrt2 = 0.7071067811865476
+	var i: I64 = 0
+	for i < 576 {
+		let l = math.Sin(i as F64 * 0.11)
+		let r = math.Cos(i as F64 * 0.23)
+		xrL[i] = l
+		xrR[i] = r
+		refL[i] = (l + r) * invSqrt2
+		refR[i] = (l - r) * invSqrt2
+		i += 1
+	}
+	StereoProcessMsSimd(xrL.AsSlice(), xrR.AsSlice())
+	i = 0
+	for i < 576 {
+		t.Assert(math.Abs(xrL[i] - refL[i]) < 1e-12, "StereoProcessMsSimd L mismatch at ${i}")
+		t.Assert(math.Abs(xrR[i] - refR[i]) < 1e-12, "StereoProcessMsSimd R mismatch at ${i}")
+		i += 1
+	}
+
+	// Verify AppendSanitizedMonoSimd & AppendSanitizedStereoSimd handle NaN, +Inf, -Inf, and +Inf/-Inf cancellation.
+	let nan64 = 0.0 / 0.0
+	let posInf = 1.0 / 0.0
+	let negInf = -1.0 / 0.0
+	let srcL: List[F64] = [0.5, -0.5, 2.5, -2.5, posInf, negInf, nan64, 0.25, -1.5, posInf, 0.0]
+	let srcR: List[F64] = [-0.25, 0.75, -3.0, 3.0, nan64, 1.0, -1.0, posInf, negInf, 0.125, -0.125]
+	let dstMono: List[F64] = []
+	AppendSanitizedMonoSimd(dstMono, srcL.AsSlice(), srcL.Len())
+	t.Equal(dstMono.Len(), srcL.Len())
+	i = 0
+	for i < srcL.Len() {
+		let exp = SanitizeSample(srcL[i])
+		t.Assert(dstMono[i] == exp, "AppendSanitizedMonoSimd mismatch at ${i}")
+		i += 1
+	}
+
+	let dstSt: List[F64] = []
+	AppendSanitizedStereoSimd(dstSt, srcL.AsSlice(), srcR.AsSlice(), srcL.Len())
+	t.Equal(dstSt.Len(), srcL.Len() * 2)
+	i = 0
+	for i < srcL.Len() {
+		t.Assert(dstSt[i * 2] == SanitizeSample(srcL[i]), "AppendSanitizedStereoSimd L mismatch at ${i}")
+		t.Assert(dstSt[i * 2 + 1] == SanitizeSample(srcR[i]), "AppendSanitizedStereoSimd R mismatch at ${i}")
+		i += 1
+	}
+
+	// Verify fast 32-bit ReadBitsVal matches bit-by-bit across all bit offsets 0..7 and widths 1..24.
+	let bytes: List[U8] = [0xA5u8, 0x3Cu8, 0xF1u8, 0x8Eu8, 0x57u8, 0xD2u8, 0x09u8]
+	let endBit = bytes.Len() * 8
+	var pos: I64 = 0
+	for pos < endBit {
+		var w: I64 = 1
+		for w <= 24 {
+			let got = ReadBitsVal(bytes.AsSlice(), pos, endBit, w)
+			var acc: I64 = 0
+			var p = pos
+			var k: I64 = 0
+			for k < w {
+				if p >= endBit {
+					acc = acc << 1
+				} else {
+					acc = (acc << 1) | ReadBitAt(bytes.AsSlice(), p)
+					p += 1
+				}
+				k += 1
+			}
+			t.Equal(got.value, acc)
+			t.Equal(got.pos, p)
+			w += 3
+		}
+		pos += 1
+	}
+}

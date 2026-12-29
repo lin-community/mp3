@@ -25,6 +25,14 @@ fun ReadBitsVal(buf: Slice[U8], pos: I64, end: I64, count: I64) -> BitReadRes {
 	if count <= 0 {
 		return BitReadRes{ value: 0; pos: pos }
 	}
+	let byteIdx = pos >> 3
+	if count <= 24 && pos + count <= end && byteIdx + 4 <= buf.Len() {
+		let word = ((buf[byteIdx] as I64) << 24) | ((buf[byteIdx + 1] as I64) << 16) |
+			((buf[byteIdx + 2] as I64) << 8) | (buf[byteIdx + 3] as I64)
+		let bitOff = pos & 7
+		let val = (word >> (32 - bitOff - count)) & (1 << count) - 1
+		return BitReadRes{ value: val; pos: pos + count }
+	}
 	var p = pos
 	var acc: I64 = 0
 	var i: I64 = 0
@@ -45,6 +53,48 @@ fun DecodeTrieSymbolVal(buf: Slice[U8], pos: I64, end: I64, trie: Slice[I32]) ->
 	let nodeCount = trie.Len() / 2
 	var node: I64 = 0
 	var p = pos
+	let byteIdx = p >> 3
+	if p < end && byteIdx + 4 <= buf.Len() {
+		let word = ((buf[byteIdx] as I64) << 24) | ((buf[byteIdx + 1] as I64) << 16) |
+			((buf[byteIdx + 2] as I64) << 8) | (buf[byteIdx + 3] as I64)
+		let bitOff = p & 7
+		let avail = 32 - bitOff
+		let rem = end - p
+		let fastLimit = if rem < avail { rem } else { avail }
+		var shift = 31 - bitOff
+		var steps: I64 = 0
+		for steps < fastLimit {
+			if node < 0 || node >= nodeCount {
+				return BitReadRes{ value: -1; pos: p }
+			}
+			let bit = (word >> shift) & 1
+			p += 1
+			shift -= 1
+			let val = trie[node * 2 + bit] as I64
+			if val < 0 {
+				return BitReadRes{ value: -val - 1; pos: p }
+			}
+			node = val
+			steps += 1
+		}
+		if p >= end || steps >= 32 {
+			return BitReadRes{ value: -1; pos: p }
+		}
+		for steps < 32 {
+			if p >= end || node < 0 || node >= nodeCount {
+				return BitReadRes{ value: -1; pos: p }
+			}
+			let bit = ReadBitAt(buf, p)
+			p += 1
+			let val = trie[node * 2 + bit] as I64
+			if val < 0 {
+				return BitReadRes{ value: -val - 1; pos: p }
+			}
+			node = val
+			steps += 1
+		}
+		return BitReadRes{ value: -1; pos: p }
+	}
 	var steps: I64 = 0
 	for steps < 32 {
 		if p >= end {

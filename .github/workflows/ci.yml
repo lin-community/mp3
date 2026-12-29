@@ -69,6 +69,8 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          ! grep -rnE 'import (std|core)\.ffi|@Extern|@Link|\bcurl\b|\bstty\b|\bunsafe\b' src/ --exclude='*_test.lin'
+          ! grep -rnE 'import (std|core)\.ffi|@Extern|@Link|\bcurl\b|\bstty\b' src/ --exclude='*_test.lin'
+          ! grep -rnE '\bunsafe\b' src/ --exclude='*_test.lin' --exclude='synth_simd.lin'
+          ! grep -rnE '^\s*(pub\b.*\bunsafe\b|\bunsafe\b.*\bpub\b)' src/ --include='*.lin'
           ! grep -rnE '(/Use[r]s/|/ho[m]e/|mogu[d]/lin)' . --exclude-dir=.git --exclude-dir=.lin --exclude-dir=.github
           ! grep -rnE 'path\s*=' lin.toml lin.lock
