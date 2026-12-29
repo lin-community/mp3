@@ -336,26 +336,14 @@ fun TestConcurrentDecodeAndInspectRace(t: ^testing.Test) {
 	AppendList(tagged, MakeId3v2Tag(4, 0, frames))
 	AppendList(tagged, mp3Data)
 
-	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 (C19) — capacity-N token channel advances
-	// LinRaceSync epochs between high-allocation decode iterations without serializing workers.
-	let tokens = Channel[I64].New(4)
-	_ = tokens.TrySend(1)
-	_ = tokens.TrySend(2)
-	_ = tokens.TrySend(3)
-	_ = tokens.TrySend(4)
 	let tasks: List[Task[I64]] = []
 	var w: I64 = 0
 	for w < 4 {
-		let tk = tokens
 		tasks.Push(spawn {
 			var ok = true
 			let limits = Mp3Limits.Default()
 			var iter: I64 = 0
 			for iter < 8 {
-				let tok = match tk.TryRecv() {
-					.Ok(v) => v
-					_ => 0
-				}
 				match InspectMp3(tagged.AsSlice()) {
 					.Ok(info) => {
 						if info.sampleRate != 44100 || info.frameCount != 2 {
@@ -385,9 +373,6 @@ fun TestConcurrentDecodeAndInspectRace(t: ^testing.Test) {
 					.Err(_) => {
 						ok = false
 					}
-				}
-				if tok != 0 {
-					_ = tk.TrySend(tok)
 				}
 				iter += 1
 			}
@@ -826,5 +811,65 @@ fun TestSynthSubbandSimdDifferential(t: ^testing.Test) {
 		}
 		let got = DotF64Simd2(a.AsSlice(), b.AsSlice(), n)
 		t.Assert(math.Abs(got - want) < 1e-12, "DotF64Simd2 mismatch at n=" + n.ToString())
+	}
+}
+
+@Test
+fun TestMalformedFramesAndFuzzResilience(t: ^testing.Test) {
+	// Empty, tiny, and non-sync inputs must reject cleanly.
+	let empty: List[U8] = []
+	match DecodeMp3(empty.AsSlice()) {
+		.Ok(_) => t.Fail("expected empty MP3 to fail")
+		.Err(_) => {}
+	}
+	let garbage: List[U8] = [0x00u8, 0x11u8, 0x22u8, 0xFFu8, 0xE0u8, 0xFFu8]
+	match DecodeMp3(garbage.AsSlice()) {
+		.Ok(_) => t.Fail("expected garbage MP3 to fail")
+		.Err(_) => {}
+	}
+
+	// Non-MPEG-1 or non-Layer-III headers must return UnsupportedFormat.
+	let mpeg2Hdr: List[U8] = [0xFFu8, 0xF3u8, 0x90u8, 0x00u8]
+	match ParseFrameHeader(mpeg2Hdr.AsSlice(), 0) {
+		.Ok(_) => t.Fail("expected MPEG-2 header to be rejected")
+		.Err(e) => {
+			match e.kind {
+				.UnsupportedFormat => {}
+				_ => t.Fail("expected UnsupportedFormat, got " + e.Message())
+			}
+		}
+	}
+
+	// Malformed ID3v2 non-syncsafe byte (MSB set) must fail with InvalidId3.
+	let badId3: List[U8] = [
+		0x49u8, 0x44u8, 0x33u8, 0x04u8, 0x00u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0x01u8,
+	]
+	match ParseId3(badId3.AsSlice(), Mp3Limits.Default()) {
+		.Ok(_) => t.Fail("expected invalid syncsafe ID3v2 to fail")
+		.Err(e) => {
+			match e.kind {
+				.InvalidId3 => {}
+				_ => t.Fail("expected InvalidId3, got " + e.Message())
+			}
+		}
+	}
+
+	// Deterministic pseudo-random mutated valid stream slices must never panic.
+	let valid = MakeMp3Stream(2, 9, 0, 3, 0)
+	var seed: I64 = 1234567
+	var trial: I64 = 0
+	for trial < 24 {
+		let mutated: List[U8] = List[U8].WithCapacity(valid.Len())
+		mutated.AppendSlice(valid.AsSlice())
+		var flips: I64 = 0
+		for flips < 6 {
+			seed = seed * 1103515245 + 12345 & 0x7FFFFFFF
+			let idx = seed % mutated.Len()
+			mutated[idx] = ((mutated[idx] as I64) ^ ((seed >> 8) & 0xFF)) as U8
+			flips += 1
+		}
+		_ = InspectMp3(mutated.AsSlice())
+		_ = DecodeMp3WithLimits(mutated.AsSlice(), Mp3Limits.Default())
+		trial += 1
 	}
 }

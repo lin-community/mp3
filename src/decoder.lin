@@ -513,25 +513,10 @@ pub fun DecodeMp3WithLimits(data: Slice[U8], limits: Mp3Limits) -> audio.AudioBu
 	if data.Len() > limits.maxBytes {
 		return .Err(MakeErr(.LimitExceeded, "input exceeds maxBytes"))
 	}
-	let audioStart = match Id3v2TotalSize(data, limits) {
-		.Ok(off) => off
-		.Err(e) => {
-			return .Err(e)
-		}
-	}
+	let audioStart = try Id3v2TotalSize(data, limits)
 	let audioEnd = AudioEndOffset(data)
-	let firstPos = match FindNextFrame(data, audioStart, audioEnd) {
-		.Ok(p) => p
-		.Err(e) => {
-			return .Err(e)
-		}
-	}
-	let firstHdr = match ParseFrameHeader(data, firstPos) {
-		.Ok(h) => h
-		.Err(e) => {
-			return .Err(e)
-		}
-	}
+	let firstPos = try FindNextFrame(data, audioStart, audioEnd)
+	let firstHdr = try ParseFrameHeader(data, firstPos)
 	let xing = ParseXingHeader(data, firstPos, firstHdr)
 	if xing.present && xing.hasFrames && xing.frames > 0 {
 		if !CheckSampleBudget(xing.frames, firstHdr.channels, limits.maxDecodedSamples) {

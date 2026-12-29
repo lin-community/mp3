@@ -50,12 +50,7 @@ fun Id3v2TotalSize(data: Slice[U8], limits: Mp3Limits) -> I64 ! Mp3Error {
 	}
 	let major = data[3] as I64
 	let flags = data[5] as I64
-	let bodySize = match ReadSyncsafeU32(data, 6) {
-		.Ok(v) => v
-		.Err(e) => {
-			return .Err(e)
-		}
-	}
+	let bodySize = try ReadSyncsafeU32(data, 6)
 	let footerSize = if major == 4 && (flags & 0x10) != 0 {
 		10
 	} else {
@@ -72,7 +67,7 @@ fun Id3v2TotalSize(data: Slice[U8], limits: Mp3Limits) -> I64 ! Mp3Error {
 }
 
 fun RemoveUnsync(src: Slice[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(if end > start { end - start } else { 0 })
 	var i = start
 	for i < end {
 		let b = src[i]
@@ -87,12 +82,11 @@ fun RemoveUnsync(src: Slice[U8], start: I64, end: I64) -> List[U8] {
 }
 
 fun CopySliceRange(src: Slice[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
-	var i = start
-	for i < end {
-		out.Push(src[i])
-		i += 1
+	if end <= start {
+		return []
 	}
+	let out: List[U8] = List[U8].WithCapacity(end - start)
+	out.AppendSlice(src[start..end])
 	out
 }
 
