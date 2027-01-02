@@ -1,6 +1,6 @@
 [package]
 name = "mp3"
-version = "0.1.7"
+version = "0.1.8"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin MPEG-1 Layer III (MP3) frame decoder, ID3v1/ID3v2.3/2.4 tag parser, and Xing/VBRI inspector."

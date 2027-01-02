@@ -1,0 +1,215 @@
+//! `@NoGC` SIMD-accelerated MP3 hybrid 36-point IMDCT kernels (`core.simd.F64x2.Fma`).
+//! All `unsafe` pointer operations in the `mp3` package are strictly isolated to `synth_simd*.lin`.
+
+import core.simd
+
+/// 6-row register-blocked `F64x2.Fma` 36-point IMDCT using precomputed `IMDCT36_COS` (18x18).
+@NoGC
+// SAFETY: caller guarantees `sp` holds >= 18, `cosPtr` holds >= 324, `dp` and `wp` hold >= 36 `F64`s.
+unsafe fun Imdct36PtrSimd2(sp: *F64, cosPtr: *F64, dp: *F64, wp: *F64) {
+	// SAFETY: caller guarantees `sp[0..18)`, `cosPtr[0..324)`, `dp[0..36)`, and `wp[0..36)` are valid pinned memory.
+	unsafe {
+		// Block 0: rows 0..5 (6 rows in parallel, 1 pass over sp[0..17]); mirror dp[17 - i] = -sum * wp[17 - i].
+		var a0 = simd.F64x2.Zero()
+		var a1 = simd.F64x2.Zero()
+		var a2 = simd.F64x2.Zero()
+		var a3 = simd.F64x2.Zero()
+		var a4 = simd.F64x2.Zero()
+		var a5 = simd.F64x2.Zero()
+		var k: I64 = 0
+		for k < 18 {
+			let s = simd.F64x2.Load(sp + k)
+			a0 = s.Fma(simd.F64x2.Load(cosPtr + k), a0)
+			a1 = s.Fma(simd.F64x2.Load(cosPtr + 18 + k), a1)
+			a2 = s.Fma(simd.F64x2.Load(cosPtr + 36 + k), a2)
+			a3 = s.Fma(simd.F64x2.Load(cosPtr + 54 + k), a3)
+			a4 = s.Fma(simd.F64x2.Load(cosPtr + 72 + k), a4)
+			a5 = s.Fma(simd.F64x2.Load(cosPtr + 90 + k), a5)
+			k += 2
+		}
+		let s0 = a0.Sum()
+		let s1 = a1.Sum()
+		let s2 = a2.Sum()
+		let s3 = a3.Sum()
+		let s4 = a4.Sum()
+		let s5 = a5.Sum()
+		*dp = s0 * *wp
+		*(dp + 1) = s1 * *(wp + 1)
+		*(dp + 2) = s2 * *(wp + 2)
+		*(dp + 3) = s3 * *(wp + 3)
+		*(dp + 4) = s4 * *(wp + 4)
+		*(dp + 5) = s5 * *(wp + 5)
+		*(dp + 17) = -s0 * *(wp + 17)
+		*(dp + 16) = -s1 * *(wp + 16)
+		*(dp + 15) = -s2 * *(wp + 15)
+		*(dp + 14) = -s3 * *(wp + 14)
+		*(dp + 13) = -s4 * *(wp + 13)
+		*(dp + 12) = -s5 * *(wp + 12)
+
+		// Block 1: rows 6..8 (lower half) + rows 9..11 (upper half idx 18..20) in 1 pass over sp[0..17].
+		let c1 = cosPtr + 108
+		a0 = simd.F64x2.Zero()
+		a1 = simd.F64x2.Zero()
+		a2 = simd.F64x2.Zero()
+		a3 = simd.F64x2.Zero()
+		a4 = simd.F64x2.Zero()
+		a5 = simd.F64x2.Zero()
+		k = 0
+		for k < 18 {
+			let s = simd.F64x2.Load(sp + k)
+			a0 = s.Fma(simd.F64x2.Load(c1 + k), a0)
+			a1 = s.Fma(simd.F64x2.Load(c1 + 18 + k), a1)
+			a2 = s.Fma(simd.F64x2.Load(c1 + 36 + k), a2)
+			a3 = s.Fma(simd.F64x2.Load(c1 + 54 + k), a3)
+			a4 = s.Fma(simd.F64x2.Load(c1 + 72 + k), a4)
+			a5 = s.Fma(simd.F64x2.Load(c1 + 90 + k), a5)
+			k += 2
+		}
+		let s6 = a0.Sum()
+		let s7 = a1.Sum()
+		let s8 = a2.Sum()
+		let s9 = a3.Sum()
+		let s10 = a4.Sum()
+		let s11 = a5.Sum()
+		*(dp + 6) = s6 * *(wp + 6)
+		*(dp + 7) = s7 * *(wp + 7)
+		*(dp + 8) = s8 * *(wp + 8)
+		*(dp + 11) = -s6 * *(wp + 11)
+		*(dp + 10) = -s7 * *(wp + 10)
+		*(dp + 9) = -s8 * *(wp + 9)
+		*(dp + 18) = s9 * *(wp + 18)
+		*(dp + 19) = s10 * *(wp + 19)
+		*(dp + 20) = s11 * *(wp + 20)
+		*(dp + 35) = s9 * *(wp + 35)
+		*(dp + 34) = s10 * *(wp + 34)
+		*(dp + 33) = s11 * *(wp + 33)
+
+		// Block 2: rows 12..17 (upper half idx 21..26) in 1 pass over sp[0..17]; mirror dp[35 - i] = +sum * wp[35 - i].
+		let c2 = cosPtr + 216
+		a0 = simd.F64x2.Zero()
+		a1 = simd.F64x2.Zero()
+		a2 = simd.F64x2.Zero()
+		a3 = simd.F64x2.Zero()
+		a4 = simd.F64x2.Zero()
+		a5 = simd.F64x2.Zero()
+		k = 0
+		for k < 18 {
+			let s = simd.F64x2.Load(sp + k)
+			a0 = s.Fma(simd.F64x2.Load(c2 + k), a0)
+			a1 = s.Fma(simd.F64x2.Load(c2 + 18 + k), a1)
+			a2 = s.Fma(simd.F64x2.Load(c2 + 36 + k), a2)
+			a3 = s.Fma(simd.F64x2.Load(c2 + 54 + k), a3)
+			a4 = s.Fma(simd.F64x2.Load(c2 + 72 + k), a4)
+			a5 = s.Fma(simd.F64x2.Load(c2 + 90 + k), a5)
+			k += 2
+		}
+		let s12 = a0.Sum()
+		let s13 = a1.Sum()
+		let s14 = a2.Sum()
+		let s15 = a3.Sum()
+		let s16 = a4.Sum()
+		let s17 = a5.Sum()
+		*(dp + 21) = s12 * *(wp + 21)
+		*(dp + 22) = s13 * *(wp + 22)
+		*(dp + 23) = s14 * *(wp + 23)
+		*(dp + 24) = s15 * *(wp + 24)
+		*(dp + 25) = s16 * *(wp + 25)
+		*(dp + 26) = s17 * *(wp + 26)
+		*(dp + 32) = s12 * *(wp + 32)
+		*(dp + 31) = s13 * *(wp + 31)
+		*(dp + 30) = s14 * *(wp + 30)
+		*(dp + 29) = s15 * *(wp + 29)
+		*(dp + 28) = s16 * *(wp + 28)
+		*(dp + 27) = s17 * *(wp + 27)
+	}
+}
+
+/// Single-pin `@NoGC` SIMD hybrid IMDCT + overlap-add + frequency inversion across all 32 subbands.
+@NoGC
+fun HybridImdctSimd(gi: GranuleInfo, xr: Slice[F64], overlap: Slice[F64], tmpOut: Slice[F64], hybridOut: Slice[F64]) {
+	let winLong = if gi.windowSwitching && gi.blockType == 1 {
+		IMDCT_WIN_START
+	} else if gi.windowSwitching && gi.blockType == 3 {
+		IMDCT_WIN_STOP
+	} else {
+		IMDCT_WIN_NORMAL
+	}
+	if !UseSimdF64x2() || xr.Len() < 576 || overlap.Len() < 576 || hybridOut.Len() < 576 ||
+			IMDCT36_COS.Len() < 324 || winLong.Len() < 36 || IMDCT_COS12.Len() < 72 ||
+			IMDCT_WIN_SHORT.Len() < 12 {
+		HybridImdctScalar(gi, xr, overlap, tmpOut, hybridOut)
+		return
+	}
+	let cos36 = IMDCT36_COS
+	let cos12 = IMDCT_COS12
+	let winShort = IMDCT_WIN_SHORT
+	let tmpArr: Array[F64, 36] = Array.Zero()
+	let signArr: Array[F64, 2] = [1.0, -1.0]
+	// SAFETY: `signArr` is a stack 2-element `Array[F64, 2]`.
+	let signFlip = unsafe { simd.F64x2.Load(signArr.AsPtr()) }
+	let blockIsShort = gi.windowSwitching && gi.blockType == 2
+	let mixed = gi.mixedBlock
+	fixed (xr, overlap, hybridOut, cos36, winLong, cos12, winShort) {
+		// SAFETY: verified `xr/overlap/hybridOut` >= 576, `cos36` >= 324, `winLong` >= 36, `cos12` >= 72, `winShort` >= 12.
+		unsafe {
+			let xrPtr = xr.AsPtr()
+			let ovPtr = overlap.AsPtr()
+			let hyPtr = hybridOut.AsPtr()
+			let c36Ptr = cos36.AsPtr()
+			let wLongPtr = winLong.AsPtr()
+			let c12Ptr = cos12.AsPtr()
+			let wShortPtr = winShort.AsPtr()
+			let tPtr = tmpArr.AsPtr()
+			let z2 = simd.F64x2.Zero()
+			var sb: I64 = 0
+			for sb < 32 {
+				let off = sb * 18
+				if blockIsShort && (!mixed || sb >= 2) {
+					var zi: I64 = 0
+					for zi < 36 {
+						z2.Store(tPtr + zi)
+						zi += 2
+					}
+					var w: I64 = 0
+					for w < 3 {
+						let wOff = 6 + w * 6
+						var n: I64 = 0
+						for n < 12 {
+							let cp = c12Ptr + n * 6
+							let sp = xrPtr + off + w
+							let sum = *sp * *cp + *(sp + 3) * *(cp + 1) + *(sp + 6) * *(cp + 2) +
+								*(sp + 9) * *(cp + 3) + *(sp + 12) * *(cp + 4) +
+								*(sp + 15) * *(cp + 5)
+							*(tPtr + wOff + n) = *(tPtr + wOff + n) + sum * *(wShortPtr + n)
+							n += 1
+						}
+						w += 1
+					}
+				} else {
+					Imdct36PtrSimd2(xrPtr + off, c36Ptr, tPtr, wLongPtr)
+				}
+				if (sb & 1) == 1 {
+					var t: I64 = 0
+					for t < 18 {
+						let v = simd.F64x2
+							.Load(tPtr + t)
+							.Add(simd.F64x2.Load(ovPtr + off + t))
+							.Mul(signFlip)
+						v.Store(hyPtr + off + t)
+						simd.F64x2.Load(tPtr + t + 18).Store(ovPtr + off + t)
+						t += 2
+					}
+				} else {
+					var t: I64 = 0
+					for t < 18 {
+						let v = simd.F64x2.Load(tPtr + t).Add(simd.F64x2.Load(ovPtr + off + t))
+						v.Store(hyPtr + off + t)
+						simd.F64x2.Load(tPtr + t + 18).Store(ovPtr + off + t)
+						t += 2
+					}
+				}
+				sb += 1
+			}
+		}
+	}
+}

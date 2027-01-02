@@ -56,21 +56,28 @@ jobs:
         run: lin fmt --check .
 
       - name: Static check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Optimized tests
+        run: lin test --no-cache --opt speed -v .
+
       - name: Run tests with race detector
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: UBSan tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
 
       - name: Pure-Lin and hygiene boundary check
         if: runner.os == 'Linux'
         shell: bash
         run: |
           ! grep -rnE 'import (std|core)\.ffi|@Extern|@Link|\bcurl\b|\bstty\b' src/ --exclude='*_test.lin'
-          ! grep -rnE '\bunsafe\b' src/ --exclude='*_test.lin' --exclude='synth_simd.lin'
+          ! grep -rnE '\bunsafe\b' src/ --exclude='*_test.lin' --exclude='synth_simd*.lin'
           ! grep -rnE '^\s*(pub\b.*\bunsafe\b|\bunsafe\b.*\bpub\b)' src/ --include='*.lin'
           ! grep -rnE '(/Use[r]s/|/ho[m]e/|mogu[d]/lin)' . --exclude-dir=.git --exclude-dir=.lin --exclude-dir=.github
           ! grep -rnE 'path\s*=' lin.toml lin.lock

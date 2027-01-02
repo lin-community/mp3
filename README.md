@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-[Lin](https://github.com/linlang-dev/lin) MPEG-1 Layer III (MP3) frame decoder, ID3v1/ID3v2.3/ID3v2.4 metadata parser, and Xing/Info/VBRI inspector. Zero FFI (`[pure]`), zero `unsafe` in any public API (private `core.simd` kernels isolated in `src/synth_simd.lin`), and all lookup tables live in `.rodata` `const Slice[...]`. Requires Lin `>=0.22.0-rc.1`.
+Pure-[Lin](https://github.com/linlang-dev/lin) MPEG-1 Layer III (MP3) frame decoder, ID3v1/ID3v2.3/ID3v2.4 metadata parser, and Xing/Info/VBRI inspector. Zero FFI (`[pure]`), zero `unsafe` in any public API (private `core.simd` kernels isolated in `src/synth_simd*.lin`), and all lookup tables live in `.rodata` `const Slice[...]`. Requires Lin `>=0.22.0`.
 
 ## Features
 
@@ -16,10 +16,10 @@ Pure-[Lin](https://github.com/linlang-dev/lin) MPEG-1 Layer III (MP3) frame deco
 
 ```toml
 [dependencies]
-"lin-community/mp3" = "0.1.6"
+"lin-community/mp3" = "0.1.8"
 ```
 
-Requires Lin `>=0.22.0-rc.1`. Dependency: `lin-community/audio >=0.1.3`.
+Requires Lin `>=0.22.0`. Dependency: `lin-community/audio >=0.1.3`.
 
 ## Quick Start
 
@@ -45,16 +45,14 @@ fun Run(rawBytes: Slice[U8]) {
 
 ## Performance Baselines
 
-Apple M6 (`arm64`, `Lin 0.22.0-rc.1 --opt speed`, 100% pure Lin `F64x2.Fma` / `U8x16` SIMD):
+Apple Silicon (`aarch64-macos`, `Lin 0.22.0 --opt speed`, `lin bench --opt speed --time 100ms --samples 3 .`, `v0.1.8`):
 
-| Workload | v0.1.5 | v0.1.6 | Speedup | Realtime Factor (44.1 kHz) |
-| :--- | ---: | ---: | :---: | :---: |
-| `DecodeFrameMono` (1 frame, 1,152 samples) | `237.8 us` | **`53.0 us`** | **4.49×** | **493×** |
-| `DecodeShortMp3` (8 mono frames, 9,216 samples) | `1063.1 us` | **`243.7 us`** | **4.36×** | **857×** (`30.5 us/frame`) |
-| `DecodeStereoActive` (16 M/S frames, 36,864 samples) | `5651.9 us` | **`2217.2 us`** | **2.55×** | **188×** (`138.6 us/frame`) |
-| `InspectMp3` (1,000 frames) | `30.1 us` | **`30.1 us`** | `1.00×` | `13.9 GB/s` |
-
-*For reference on the same Apple M6, a `clang -O3` C implementation of the DSP core alone (`IMDCT36 + 32-band PQMF`, 8 mono frames without bitstream parsing or buffer allocation) runs at `113.4 us` (`14.2 us/frame`), putting pure-Lin `mp3 0.1.6` end-to-end decoding (`243.7 us` = `30.5 us/frame`, including ID3/sync/bitstream/Huffman/allocation) within `2.15×` of bare C `-O3` DSP.*
+| Workload | Median | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchSyncFrames1k` | `32.2 us` | `12.07 GB/s` | `0 B` | `0` |
+| `BenchParseId3v2` | `3.5 us` | `32.5 MB/s` | `778 B` | `20` |
+| `BenchDecodeFrameMono` | `54.8 us` | `7.3 MB/s` | `81.1 KB` | `42` |
+| `BenchDecodeShortMp3` | `285.4 us` | `11.1 MB/s` | `144.0 KB` | `42` |
 
 ## Known Limitations
 
